@@ -1,9 +1,12 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
-import * as path from 'path';
 import { ActiveProviderId, ProviderId } from './types';
-import { getActiveCodexAuthPath, getActiveGoogleAccountsPath, getDaemonSearchDirs } from './constants';
-import { isCodexAppServerProcess } from './quota-values';
+import {
+  getActiveCodexAuthPath,
+  getActiveCodexConfigPath,
+  getActiveGoogleAccountsPath
+} from './constants';
+import { isAntigravityHubProcess, isCodexAppServerProcess } from './quota-values';
 
 export interface ProviderRuntimeDescriptor {
   id: ProviderId;
@@ -13,62 +16,26 @@ export interface ProviderRuntimeDescriptor {
   isRunningOrActive: () => boolean;
 }
 
-let cachedDaemonAlive: { value: boolean; checkedAt: number } | null = null;
-const DAEMON_ALIVE_TTL_MS = 3000;
-
-function getHostScopedDaemonDirs(): string[] {
-  const allDirs = getDaemonSearchDirs();
-  const isAntigravityIdeHost = (vscode.env?.appName || '')
-    .toLowerCase()
-    .includes('antigravity');
-  const agConfig = vscode.workspace?.getConfiguration?.('antigravity');
-  const agServerArgs = agConfig?.get<string[]>('serverArgs', []);
-  const explicitIdeAppData =
-    Boolean(agConfig?.get<boolean>('isAntigravityIde', false)) ||
-    (Array.isArray(agServerArgs) &&
-      agServerArgs.some((arg) => String(arg || '').includes('antigravity-ide')));
-  if (isAntigravityIdeHost || explicitIdeAppData) {
-    return allDirs;
+function hasLocalAntigravityHubProcess(): boolean {
+  const getHandles = (process as any)._getActiveHandles;
+  if (typeof getHandles !== 'function') return false;
+  try {
+    const handles: any[] = getHandles.call(process) || [];
+    return handles.some((h) => isAntigravityHubProcess(h) !== null);
+  } catch {
+    return false;
   }
-  return allDirs.filter(
-    (dir) => path.basename(path.dirname(dir)).toLowerCase() !== 'antigravity-ide'
-  );
-}
-
-function hasAliveAntigravityDaemon(): boolean {
-  const now = Date.now();
-  if (cachedDaemonAlive && now - cachedDaemonAlive.checkedAt < DAEMON_ALIVE_TTL_MS) {
-    return cachedDaemonAlive.value;
-  }
-  const dirs = getHostScopedDaemonDirs();
-  for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    try {
-      const files = fs
-        .readdirSync(dir)
-        .filter((f) => (f.startsWith('hub_') || f.startsWith('ls_')) && f.endsWith('.json'));
-      for (const file of files) {
-        try {
-          const data = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
-          if (typeof data.pid === 'number' && data.pid > 0) {
-            process.kill(data.pid, 0);
-            cachedDaemonAlive = { value: true, checkedAt: now };
-            return true;
-          }
-        } catch {}
-      }
-    } catch {}
-  }
-  cachedDaemonAlive = { value: false, checkedAt: now };
-  return false;
 }
 
 function hasLiveCodexAppServer(): boolean {
   const getHandles = (process as any)._getActiveHandles;
   if (typeof getHandles !== 'function') return false;
+  const customCli = vscode.workspace
+    ?.getConfiguration?.('chatgpt')
+    ?.get<string>('cliExecutable', '');
   try {
     const handles: any[] = getHandles.call(process) || [];
-    return handles.some((h) => isCodexAppServerProcess(h, false));
+    return handles.some((h) => isCodexAppServerProcess(h, false, customCli));
   } catch {
     return false;
   }
@@ -91,7 +58,7 @@ export const PROVIDER_RUNTIME_REGISTRY: Record<ProviderId, ProviderRuntimeDescri
         const ext = vscode.extensions?.getExtension?.(extId);
         if (ext) return true;
       }
-      return hasAliveAntigravityDaemon();
+      return hasLocalAntigravityHubProcess();
     }
   },
   codex: {
@@ -131,10 +98,30 @@ export const PROVIDER_RUNTIME_REGISTRY: Record<ProviderId, ProviderRuntimeDescri
   }
 };
 
+function hasKeyringCodexConfigHint(): boolean {
+  try {
+    const cfgPath = getActiveCodexConfigPath();
+    if (!fs.existsSync(cfgPath)) return false;
+    const content = fs.readFileSync(cfgPath, 'utf8');
+    // Match top-level `cli_auth_credentials_store = "keyring"` (before any `[section]`)
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, '').trim();
+      if (!line) continue;
+      if (line.startsWith('[')) break;
+      const m = line.match(/^cli_auth_credentials_store\s*=\s*["']([^"']+)["']/i);
+      if (m) {
+        const mode = m[1].trim().toLowerCase();
+        return mode === 'keyring' || mode === 'auto';
+      }
+    }
+  } catch {}
+  return false;
+}
+
 /**
  * Determines which provider deck should be selected by default on initial launch:
  * - Inside Antigravity IDE (or if Antigravity daemon is running), defaults to 'antigravity'.
- * - Otherwise, if OpenAI Codex extension or ~/.codex/auth.json exists, defaults to 'codex'.
+ * - Otherwise, if OpenAI Codex extension, ~/.codex/auth.json, or keyring-backed Codex config exists, defaults to 'codex'.
  */
 export function detectDefaultProvider(): ActiveProviderId {
   const appName = (vscode.env.appName || '').toLowerCase();
@@ -146,7 +133,8 @@ export function detectDefaultProvider(): ActiveProviderId {
   }
   if (
     PROVIDER_RUNTIME_REGISTRY.codex.isRunningOrActive() ||
-    fs.existsSync(getActiveCodexAuthPath())
+    fs.existsSync(getActiveCodexAuthPath()) ||
+    hasKeyringCodexConfigHint()
   ) {
     return 'codex';
   }

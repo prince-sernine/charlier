@@ -2,7 +2,12 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { getCharlierDir, getCodexProfilesDir, getProfilesDir } from './constants';
+import {
+  getCharlierDir,
+  getCodexHomeDir,
+  getCodexProfilesDir,
+  getProfilesDir
+} from './constants';
 
 export type IsolatedProviderId = 'codex' | 'antigravity';
 
@@ -125,6 +130,16 @@ function getRealHomeDir(roots?: CliIsolationRoots): string {
 
 function getRealCodexHomeDir(roots?: CliIsolationRoots): string {
   if (roots?.realCodexHomeDir) return roots.realCodexHomeDir;
+  const envCodexHome = (roots?.env?.CODEX_HOME ?? (!roots?.realHomeDir ? process.env.CODEX_HOME : undefined) ?? '').trim();
+  if (envCodexHome) {
+    if (envCodexHome === '~' || envCodexHome.startsWith('~/') || envCodexHome.startsWith('~\\')) {
+      return path.join(getRealHomeDir(roots), envCodexHome.slice(2));
+    }
+    return path.resolve(envCodexHome);
+  }
+  if (!roots?.realHomeDir && !roots?.env) {
+    return getCodexHomeDir();
+  }
   return path.join(getRealHomeDir(roots), '.codex');
 }
 
@@ -160,6 +175,7 @@ function writeFileAtomic(filePath: string, data: string | Buffer, mode = 0o600):
   const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
   fs.writeFileSync(tmpPath, buf, { mode });
 
+  const retryDelays = [10, 25, 50];
   try {
     let renamed = false;
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -173,6 +189,13 @@ function writeFileAtomic(filePath: string, data: string | Buffer, mode = 0o600):
             throw err;
           }
           break;
+        }
+        if (attempt < retryDelays.length) {
+          try {
+            if (typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function') {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryDelays[attempt]);
+            }
+          } catch {}
         }
       }
     }
@@ -351,14 +374,12 @@ function readCodexAuthMeta(filePath: string): ParsedCodexAuthMeta | null {
       const lr = Date.parse(parsed.last_refresh);
       if (Number.isFinite(lr)) freshnessMs = lr;
     } else if (typeof parsed?.last_refresh === 'number' && Number.isFinite(parsed.last_refresh)) {
-      freshnessMs = parsed.last_refresh;
+      freshnessMs = parsed.last_refresh > 1e12 ? parsed.last_refresh : parsed.last_refresh * 1000;
     }
     if (!freshnessMs && accessToken) {
       const claims = decodeJwtClaims(accessToken);
-      if (typeof claims?.iat === 'number') {
+      if (typeof claims?.iat === 'number' && Number.isFinite(claims.iat)) {
         freshnessMs = claims.iat * 1000;
-      } else if (typeof claims?.exp === 'number') {
-        freshnessMs = claims.exp * 1000;
       }
     }
     if (!freshnessMs) {
@@ -486,6 +507,82 @@ function collectCodexExtensionBinDirs(
   return binDirs;
 }
 
+function collectAntigravityExtensionBinDirs(
+  home: string,
+  platform: NodeJS.Platform,
+  arch: string,
+  explicitExtPaths?: string[],
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const targetTriples: string[] = [];
+  if (platform === 'win32') {
+    targetTriples.push(
+      arch === 'arm64' ? 'windows-arm64' : 'windows-x64',
+      arch === 'arm64' ? 'win32-arm64' : 'win32-x64',
+      arch === 'arm64' ? 'windows-aarch64' : 'windows-x86_64'
+    );
+  } else if (platform === 'darwin') {
+    targetTriples.push(
+      arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64',
+      arch === 'arm64' ? 'macos-aarch64' : 'macos-x86_64'
+    );
+  } else {
+    targetTriples.push(
+      arch === 'arm64' ? 'linux-arm64' : 'linux-x64',
+      arch === 'arm64' ? 'linux-aarch64' : 'linux-x86_64'
+    );
+  }
+
+  const extRoots: string[] = [];
+  if (Array.isArray(explicitExtPaths)) {
+    for (const p of explicitExtPaths) {
+      if (p) extRoots.push(p);
+    }
+  }
+
+  const vscodeExtEnv = env.VSCODE_EXTENSIONS || process.env.VSCODE_EXTENSIONS;
+  const ideExtParents = [
+    ...(vscodeExtEnv ? [vscodeExtEnv] : []),
+    path.join(home, '.vscode', 'extensions'),
+    path.join(home, '.vscode-insiders', 'extensions'),
+    path.join(home, '.vscode-server', 'extensions'),
+    path.join(home, '.vscode-server-insiders', 'extensions'),
+    path.join(home, '.antigravity-ide', 'extensions'),
+    path.join(home, '.antigravity', 'extensions'),
+    path.join(home, '.antigravity-server', 'extensions'),
+    path.join(home, '.cursor', 'extensions'),
+    path.join(home, '.windsurf', 'extensions')
+  ];
+  const matchedDirs: Array<{ version: string; dir: string }> = [];
+  for (const parent of ideExtParents) {
+    try {
+      if (!fs.existsSync(parent)) continue;
+      for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const lower = entry.name.toLowerCase();
+        if (!lower.startsWith('google.google-antigravity-')) continue;
+        const verMatch = entry.name.match(/^google\.google-antigravity-([0-9.]+)/i);
+        matchedDirs.push({
+          version: verMatch ? verMatch[1] : '0',
+          dir: path.join(parent, entry.name)
+        });
+      }
+    } catch {}
+  }
+  matchedDirs.sort((a, b) => compareSemverDesc(a.version, b.version));
+  for (const m of matchedDirs) extRoots.push(m.dir);
+
+  const binDirs: string[] = [];
+  for (const rootDir of extRoots) {
+    binDirs.push(path.join(rootDir, 'bin'));
+    for (const triple of targetTriples) {
+      binDirs.push(path.join(rootDir, 'bin', triple));
+    }
+    binDirs.push(path.join(rootDir, 'server'));
+  }
+  return binDirs;
+}
+
 function collectNvmNodeBinDirs(home: string, baseEnv: NodeJS.ProcessEnv): string[] {
   const nvmDir = (baseEnv.NVM_DIR || '').trim() || path.join(home, '.nvm');
   const versionsDir = path.join(nvmDir, 'versions', 'node');
@@ -525,8 +622,17 @@ export function resolveCliBinary(
     .filter(Boolean);
   const binNames = getBinNames(binaryBase, platform);
 
-  const prependDirOverride = (dir: string): Record<string, string> => {
+  const prependDirOverride = (dir: string, forceFront = false): Record<string, string> => {
     const norm = (s: string) => (platform === 'win32' ? s.toLowerCase() : s);
+    if (forceFront) {
+      if (segments.length > 0 && norm(segments[0]) === norm(dir)) {
+        return {};
+      }
+      const rest = segments.filter((s) => norm(s) !== norm(dir));
+      return {
+        [pathKey]: rest.length > 0 ? `${dir}${sep}${rest.join(sep)}` : dir
+      };
+    }
     if (segments.some((s) => norm(s) === norm(dir))) {
       return {};
     }
@@ -548,7 +654,7 @@ export function resolveCliBinary(
   if (configured && isExecutableFile(configured, platform)) {
     return {
       executablePath: configured,
-      pathOverride: prependDirOverride(path.dirname(configured)),
+      pathOverride: prependDirOverride(path.dirname(configured), true),
       source: 'config'
     };
   }
@@ -565,9 +671,20 @@ export function resolveCliBinary(
     }
   }
 
-  // 3. Extension-bundled binaries (e.g. `openai.chatgpt/bin/<os>-<arch>/codex`)
+  // 3. Extension-bundled binaries (`openai.chatgpt/bin/<os>-<arch>/codex`, `google.google-antigravity/bin/agy`)
   if (binaryBase === 'codex') {
     for (const extBinDir of collectCodexExtensionBinDirs(home, platform, arch, options?.extensionPaths, env)) {
+      const found = findBinInDir(extBinDir, binNames, platform);
+      if (found) {
+        return {
+          executablePath: found,
+          pathOverride: prependDirOverride(extBinDir),
+          source: 'extension'
+        };
+      }
+    }
+  } else if (binaryBase === 'agy') {
+    for (const extBinDir of collectAntigravityExtensionBinDirs(home, platform, arch, options?.extensionPaths, env)) {
       const found = findBinInDir(extBinDir, binNames, platform);
       if (found) {
         return {
@@ -731,12 +848,23 @@ export function resolveBinaryPathOverride(
  * Syncs rotated single-use RTR Codex tokens from an isolated CLI home back to the vault profile
  * when the CLI home holds a strictly newer token than the vault.
  */
-function healProfileAuthHealthAfterCliSync(profileDir: string): void {
+function healProfileAuthHealthAfterCliSync(
+  profileDir: string,
+  tokenFreshnessMs = 0
+): void {
   const metaPath = path.join(profileDir, 'metadata.json');
   if (!fs.existsSync(metaPath)) return;
   try {
     const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
     if (raw && (raw.authStatus === 'revoked' || raw.authStatus === 'expired')) {
+      const checkedAt =
+        typeof raw.authCheckedAt === 'number' && Number.isFinite(raw.authCheckedAt)
+          ? raw.authCheckedAt
+          : 0;
+      // Do not clear a revocation/expiry recorded AFTER this CLI token was minted/written.
+      if (checkedAt > 0 && tokenFreshnessMs > 0 && tokenFreshnessMs <= checkedAt) {
+        return;
+      }
       raw.authStatus = 'ok';
       delete raw.authErrorCode;
       delete raw.authErrorMessage;
@@ -831,7 +959,14 @@ export function syncCodexCliHomeToVault(
   }
 
   writeFileAtomic(vaultAuthPath, cliMeta.rawText, 0o600);
-  healProfileAuthHealthAfterCliSync(profileDir);
+  // Only heal authStatus when refresh_token actually rotated (or no prior refresh_token existed)
+  // AND the CLI token is strictly newer than any recorded authCheckedAt revocation.
+  const refreshChanged = Boolean(
+    cliMeta.refreshToken && cliMeta.refreshToken !== vaultMeta?.refreshToken
+  );
+  if (refreshChanged) {
+    healProfileAuthHealthAfterCliSync(profileDir, cliMeta.freshnessMs);
+  }
   return true;
 }
 
@@ -1038,10 +1173,31 @@ export function syncAntigravityCliHomeToVault(
   if (!cliMeta) return false;
 
   const vaultMeta = readAntigravityKeyringTokenMeta(vaultKeyringPath);
+  let vaultFallbackExpiryMs = 0;
+  let vaultFallbackAccess = '';
+  let vaultFallbackRefresh = '';
+  let vaultFallbackExists = false;
+  if (!vaultMeta && fs.existsSync(vaultOAuthPath)) {
+    try {
+      const parsedOAuth = JSON.parse(fs.readFileSync(vaultOAuthPath, 'utf8'));
+      vaultFallbackExists = true;
+      vaultFallbackAccess = String(parsedOAuth?.access_token || '');
+      vaultFallbackRefresh = String(parsedOAuth?.refresh_token || '');
+      if (typeof parsedOAuth?.expiry_date === 'number' && Number.isFinite(parsedOAuth.expiry_date)) {
+        vaultFallbackExpiryMs = parsedOAuth.expiry_date;
+      }
+    } catch {}
+  }
+
+  const effectiveVaultAccess = vaultMeta ? vaultMeta.accessToken : vaultFallbackAccess;
+  const effectiveVaultRefresh = vaultMeta ? vaultMeta.refreshToken : vaultFallbackRefresh;
+  const effectiveVaultExpiryMs = vaultMeta ? vaultMeta.expiryMs : vaultFallbackExpiryMs;
+  const hasVaultRecord = Boolean(vaultMeta || vaultFallbackExists);
+
   if (
-    vaultMeta &&
-    vaultMeta.accessToken === cliMeta.accessToken &&
-    vaultMeta.refreshToken === cliMeta.refreshToken
+    hasVaultRecord &&
+    effectiveVaultAccess === cliMeta.accessToken &&
+    effectiveVaultRefresh === cliMeta.refreshToken
   ) {
     return false;
   }
@@ -1052,13 +1208,13 @@ export function syncAntigravityCliHomeToVault(
     cliMtime = fs.statSync(cliTokenPath).mtimeMs;
   } catch {}
   try {
-    vaultMtime = fs.statSync(vaultKeyringPath).mtimeMs;
+    vaultMtime = fs.statSync(vaultMeta ? vaultKeyringPath : vaultOAuthPath).mtimeMs;
   } catch {}
 
-  if (vaultMeta && cliMeta.expiryMs < vaultMeta.expiryMs) {
+  if (hasVaultRecord && effectiveVaultExpiryMs > 0 && cliMeta.expiryMs < effectiveVaultExpiryMs) {
     return false;
   }
-  if (vaultMeta && cliMeta.expiryMs === vaultMeta.expiryMs && cliMtime <= vaultMtime) {
+  if (hasVaultRecord && cliMeta.expiryMs === effectiveVaultExpiryMs && cliMtime <= vaultMtime) {
     return false;
   }
 
@@ -1077,8 +1233,13 @@ export function syncAntigravityCliHomeToVault(
     token_type: 'Bearer',
     ...(cliMeta.expiryMs > 0 ? { expiry_date: cliMeta.expiryMs } : {})
   };
+  const refreshChanged = Boolean(
+    cliMeta.refreshToken && cliMeta.refreshToken !== effectiveVaultRefresh
+  );
   writeFileAtomic(vaultOAuthPath, JSON.stringify(synthesizedOAuth, null, 2), 0o600);
-  healProfileAuthHealthAfterCliSync(profileDir);
+  if (refreshChanged) {
+    healProfileAuthHealthAfterCliSync(profileDir, cliMtime);
+  }
   return true;
 }
 

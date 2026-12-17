@@ -33,9 +33,19 @@ export function getActiveOAuthCredsPath(): string {
 export function getCodexHomeDir(): string {
   const envHome = process.env.CODEX_HOME?.trim();
   if (envHome) {
+    const expanded =
+      envHome === '~'
+        ? os.homedir()
+        : envHome.startsWith('~/') || envHome.startsWith('~\\')
+          ? path.join(os.homedir(), envHome.slice(2))
+          : envHome;
     try {
-      if (fs.existsSync(envHome) && fs.statSync(envHome).isDirectory()) {
-        return fs.realpathSync(envHome);
+      if (fs.existsSync(expanded)) {
+        if (fs.statSync(expanded).isDirectory()) {
+          return fs.realpathSync(expanded);
+        }
+      } else {
+        return path.resolve(expanded);
       }
     } catch {}
   }
@@ -88,6 +98,13 @@ export function getIdeGlobalStorageDirs(): string[] {
     for (const ide of ideFolders) {
       results.push(path.join(base, ide, 'User', 'globalStorage'));
     }
+  }
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
+    results.push(
+      path.join(home, '.vscode-server', 'data', 'User', 'globalStorage'),
+      path.join(home, '.vscode-server-insiders', 'data', 'User', 'globalStorage'),
+      path.join(home, '.antigravity-server', 'data', 'User', 'globalStorage')
+    );
   }
   return results;
 }

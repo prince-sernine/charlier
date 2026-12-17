@@ -3,13 +3,18 @@ export type ActiveProviderId = 'antigravity' | 'codex';
 
 export type UserPlanTier =
   | 'FREE'
+  | 'GO'
   | 'PLUS'
+  | 'PRO_LITE'
   | 'PRO'
+  | 'PRO_MAX'
+  | 'ULTRA_LITE'
   | 'ULTRA'
   | 'TEAM'
   | 'ENTERPRISE'
   | 'EDU'
-  | 'API_KEY';
+  | 'API_KEY'
+  | 'UNKNOWN';
 
 export interface CachedQuotaMetric {
   plan: string;
@@ -19,10 +24,12 @@ export interface CachedQuotaMetric {
   carbon?: string;
   gemini5h?: string;
   gemini5hReset?: string;
+  gemini5hCappedBy7d?: boolean;
   gemini7d?: string;
   gemini7dReset?: string;
   claude5h?: string;
   claude5hReset?: string;
+  claude5hCappedBy7d?: boolean;
   claude7d?: string;
   claude7dReset?: string;
   geminiReset?: string;
@@ -74,11 +81,17 @@ export interface PrepareNewLoginResult {
   wasExisting: boolean;
 }
 
+export interface FailoverRailConfig {
+  enabled: boolean;
+  queue: string[];
+}
+
 export interface CharlierState {
   activeProfileId: string | null;
   activeCodexProfileId?: string | null;
   selectedProvider?: ActiveProviderId;
   selectedProviderByHost?: Partial<Record<'antigravity' | 'vscode', ActiveProviderId>>;
+  failoverRail?: Partial<Record<ActiveProviderId, FailoverRailConfig>>;
   promptedUnsavedEmails?: string[];
   promptedUnsavedCodexIdentities?: string[];
   lastUpdated: number;
@@ -121,8 +134,12 @@ export interface QuotaSummary {
   accountId?: string;
   tier:
     | 'Free Tier'
+    | 'Go Plan'
     | 'Plus Plan'
+    | 'Pro Lite'
     | 'Pro Plan'
+    | 'Pro Max'
+    | 'Ultra Lite'
     | 'Ultra Plan'
     | 'Team Plan'
     | 'Enterprise'

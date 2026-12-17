@@ -505,6 +505,107 @@ test('flicker invariants E2E: real Cockpit script preserves hero node, drawer an
   dom.click(cliBtnA3);
   assert.equal(cliBtnA3.classList.contains('is-busy'), false);
   assert.equal(cliBtnA3.textContent, '>_ Focus CLI');
+
+  // Mid-turn Codex Switch -> CUT_NOW_CODEX morph must clear .is-busy immediately (never stuck on Switching... for 5.5s!)
+  const sCodexDrainIdle = makeState('codex');
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'codex', bodyHtml: provider.buildBodyHtml(sCodexDrainIdle) });
+  dom.flushRaf();
+  dom.flushRaf();
+  const codexSwitchBtn = dom.doc.querySelector('[data-card-key="c2"] .btn-switch');
+  assert.ok(codexSwitchBtn, 'c2 switch button must exist');
+  dom.click(codexSwitchBtn);
+  assert.equal(codexSwitchBtn.classList.contains('is-busy'), true);
+  assert.equal(codexSwitchBtn.textContent, 'Switching...');
+  const sCodexDraining = makeState('codex');
+  sCodexDraining.codex.pendingDrain = { targetProfileId: 'c2', targetProfileName: 'C2', isAutoFailover: false };
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'codex', bodyHtml: provider.buildBodyHtml(sCodexDraining) });
+  assert.equal(codexSwitchBtn.getAttribute('data-action'), 'CUT_NOW_CODEX');
+  assert.equal(codexSwitchBtn.classList.contains('is-busy'), false, 'SWITCH_PROFILE -> CUT_NOW_CODEX morph must atomically clear is-busy');
+  assert.match(codexSwitchBtn.textContent, /Cut Now/);
+  // Flip back to Antigravity for subsequent LIVE_CUT assertions
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'antigravity', bodyHtml: provider.buildBodyHtml(sClaimed) });
+  dom.flushRaf();
+  dom.flushRaf();
+
+  // LIVE_CUT cue: pulses hero card + reveals overlay pill with zero DOM replacement, survives same-deck PATCH_DOM,
+  // ignores cross-deck messages, and clears cleanly when flipping decks!
+  const pillEl = dom.doc.querySelector('[data-live-cut-pill]');
+  assert.ok(pillEl, 'hero card must render a keyed hidden live-cut-pill');
+  assert.equal(pillEl.hidden, true);
+  dom.postFromHost({
+    type: 'LIVE_CUT',
+    provider: 'codex',
+    label: 'LIVE CUT',
+    detail: 'chats & active Goals live',
+    durationMs: 2200
+  });
+  assert.equal(heroBefore.classList.contains('is-live-cut'), false, 'cross-provider LIVE_CUT must be ignored');
+  assert.equal(pillEl.hidden, true);
+
+  dom.postFromHost({
+    type: 'LIVE_CUT',
+    provider: 'antigravity',
+    label: 'LIVE CUT',
+    detail: 'open chats untouched',
+    durationMs: 2200
+  });
+  assert.equal(heroBefore.classList.contains('is-live-cut'), true, 'matching-deck LIVE_CUT must apply .is-live-cut');
+  assert.equal(pillEl.hidden, false, 'LIVE_CUT must reveal live-cut-pill');
+  assert.equal(pillEl.textContent, 'LIVE CUT');
+  assert.equal(pillEl.getAttribute('aria-label'), 'LIVE CUT: open chats untouched');
+
+  // Post-switch background quota PATCH_DOM on the same deck MUST NOT wipe .is-live-cut or hide the pill!
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'antigravity', bodyHtml: provider.buildBodyHtml(s1) });
+  assert.equal(dom.doc.querySelector('.hero-card'), heroBefore, 'hero card DOM element must survive same-deck PATCH_DOM during LIVE_CUT');
+  assert.equal(heroBefore.classList.contains('is-live-cut'), true, 'same-deck PATCH_DOM must preserve .is-live-cut during active cue');
+  assert.equal(dom.doc.querySelector('[data-live-cut-pill]'), pillEl, 'live-cut-pill DOM element must stay keyed and untouched');
+  assert.equal(pillEl.hidden, false, 'same-deck PATCH_DOM must preserve visible live-cut-pill');
+
+  // Rapid back-to-back LIVE_CUT resets stale aria-label when detail is omitted and updates label cleanly
+  dom.postFromHost({
+    type: 'LIVE_CUT',
+    provider: 'antigravity',
+    label: 'RECONNECTED',
+    detail: '',
+    durationMs: 2200
+  });
+  assert.equal(heroBefore.classList.contains('is-live-cut'), true);
+  assert.equal(pillEl.hidden, false);
+  assert.equal(pillEl.textContent, 'RECONNECTED');
+  assert.equal(pillEl.getAttribute('aria-label'), null, 'rapid LIVE_CUT without detail must clear previous aria-label');
+
+  // Active -> Empty Hero on same deck (e.g. + Add Account) must clear LIVE_CUT cleanly
+  const sEmpty = {
+    ...s1,
+    antigravity: {
+      ...s1.antigravity,
+      activeProfileId: null,
+      sessionKind: 'none',
+      liveSession: { email: null, hasOAuthCreds: false, isExpired: false, tokenExpiryDate: null }
+    }
+  };
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'antigravity', bodyHtml: provider.buildBodyHtml(sEmpty) });
+  assert.equal(heroBefore.classList.contains('is-live-cut'), false, 'Active -> Empty transition must clear .is-live-cut');
+
+  // Empty -> Active coalesced race: LIVE_CUT arriving on Empty Hero queues pendingLiveCut until Active Hero mounts
+  dom.postFromHost({
+    type: 'LIVE_CUT',
+    provider: 'antigravity',
+    label: 'LIVE CUT',
+    detail: 'zero-reload ghost swap',
+    durationMs: 2200
+  });
+  assert.equal(heroBefore.classList.contains('is-live-cut'), false, 'Empty Hero must NOT display .is-live-cut');
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'antigravity', bodyHtml: provider.buildBodyHtml(s1) });
+  assert.equal(heroBefore.classList.contains('is-live-cut'), true, 'pending LIVE_CUT must fire once Active Hero mounts');
+  assert.equal(dom.doc.querySelector('[data-live-cut-pill]').hidden, false);
+
+  // Flipping decks clears the previous deck's LIVE_CUT cue immediately
+  dom.postFromHost({ type: 'PATCH_DOM', selectedProvider: 'codex', bodyHtml: provider.buildBodyHtml(sCodex) });
+  dom.flushRaf();
+  dom.flushRaf();
+  assert.equal(heroBefore.classList.contains('is-live-cut'), false, 'deck flip must clear previous deck LIVE_CUT');
+  assert.equal(dom.doc.querySelector('[data-live-cut-pill]').hidden, true, 'deck flip must hide live-cut-pill');
 });
 
 test('flicker invariants: CSS gates drawerReveal on .is-opening, locks .btn-cli-only width, and StatusBar avoids redundant sets & orders bg/color monotonically', async () => {
@@ -514,6 +615,12 @@ test('flicker invariants: CSS gates drawerReveal on .is-opening, locks .btn-cli-
   assert.match(css, /\.card-drawer\.is-opening\s*\{[^}]*animation:\s*drawerReveal/);
   assert.match(css, /\.btn-cli-only\s*\{[^}]*min-width:\s*86px/);
   assert.match(css, /\.account-card\s*\{[^}]*contain:\s*layout style/);
+  assert.match(css, /\.hero-card\.is-live-cut\s*\{/);
+  assert.match(css, /\.hero-card\.needs-reauth:not\(\.is-live-cut\)/);
+  assert.match(css, /\.live-cut-pill\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(css, /\.live-cut-pill\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /body\.vscode-high-contrast\s+\.hero-card\.is-live-cut/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hero-card\.is-live-cut::after\s*\{\s*display:\s*none;\s*\}/);
 
   // Instrumented StatusBarItem test
   const propertyLog = [];
@@ -804,4 +911,9 @@ test('Cockpit PATCH_DOM live-updates 5h bars independently when 7d stays unchang
   assert.equal(getPool('#hero-section', 'pool-Codex · 5-Hour Fast Pool').val, '74%');
   assert.ok(getPool('#hero-section', 'pool-Codex · 5-Hour Fast Pool').style.includes('width: 74%'));
   assert.equal(getPool('#hero-section', 'pool-Codex · 7-Day Weekly Pool').val, '69%');
+
+  // High Contrast Light contrast invariant on .queued-tag and .drain-dot
+  const css = fs.readFileSync(path.resolve('media/cockpit.css'), 'utf8');
+  assert.match(css, /body\.vscode-high-contrast-light\s+\.queued-tag\s*\{[^}]*color:\s*#1F5FBF/i);
+  assert.match(css, /body\.vscode-high-contrast-light\s+\.drain-dot\s*\{[^}]*background:\s*#1F5FBF/i);
 });

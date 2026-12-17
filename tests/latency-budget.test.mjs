@@ -391,7 +391,10 @@ test('CredentialWatcher shortenMute unmutes early and ignores selectedProviderBy
     path.resolve('dist')
   );
   let extEvents = 0;
-  const watcher = new mod.exports.CredentialWatcher(() => { extEvents++; });
+  let metaEvents = 0;
+  const watcher = new mod.exports.CredentialWatcher(() => { extEvents++; }, {
+    onMetadataChanged: () => { metaEvents++; }
+  });
   watcher.start();
   try {
     await wait(120);
@@ -409,12 +412,87 @@ test('CredentialWatcher shortenMute unmutes early and ignores selectedProviderBy
     await wait(350);
     assert.equal(extEvents, 0, 'provider-flip state writes must not wake external change watcher');
 
+    // Updating failoverRail in state.json MUST wake sibling windows so Relay Rail stays synced
+    fs.writeFileSync(
+      path.join(charlier, 'state.json'),
+      JSON.stringify({
+        selectedProvider: 'codex',
+        selectedProviderByHost: { vscode: 'codex' },
+        activeProfileId: 'p1',
+        activeCodexProfileId: 'c1',
+        failoverRail: { codex: { enabled: true, queue: ['c2'] } },
+        profiles: []
+      })
+    );
+    await wait(350);
+    assert.ok(extEvents >= 1, 'failoverRail state writes must wake CredentialWatcher across windows');
+    const afterRailEvents = extEvents;
+
     // Mute for 8000ms, shorten to 150ms, write oauth_creds -> must deliver quickly (<600ms)
     watcher.muteFor(8000);
     watcher.shortenMute(150);
     fs.writeFileSync(path.join(gemini, 'oauth_creds.json'), JSON.stringify({ access_token: 'fresh' }));
     await wait(550);
-    assert.ok(extEvents >= 1, 'shortenMute(150) should allow credential event within <550ms');
+    assert.ok(extEvents > afterRailEvents, 'shortenMute(150) should allow credential event within <550ms');
+
+    // Prepared coordinated cut signal (`committed: false`) stays quiet; committed signal wakes fast!
+    const beforeSigEvents = extEvents;
+    const sigPath = path.join(charlier, 'antigravity-cut-signal.json');
+    fs.writeFileSync(
+      sigPath,
+      JSON.stringify({ id: 'sig-watch-1', originWindowId: 'w2', originPid: process.pid, targetEmail: 'b@charlier.dev', committed: false, createdAt: Date.now() })
+    );
+    await wait(240);
+    assert.equal(extEvents, beforeSigEvents, 'uncommitted prepared cut signal must not trigger premature watcher wake');
+
+    fs.writeFileSync(
+      sigPath,
+      JSON.stringify({ id: 'sig-watch-1', originWindowId: 'w2', originPid: process.pid, targetEmail: 'b@charlier.dev', committed: true, createdAt: Date.now() })
+    );
+    await wait(220);
+    assert.ok(extEvents > beforeSigEvents, 'committed coordinated cut signal must wake CredentialWatcher on the fast path');
+
+    // antigravity_state.pbtxt churn (e.g. Windows jetbox_state_store storm) and isolated cli-home writes must NOT wake CredentialWatcher!
+    const agyIdeDir = path.join(gemini, 'antigravity-ide');
+    const cliHomeDir = path.join(charlier, 'profiles', 'p1', 'cli-home');
+    fs.mkdirSync(agyIdeDir, { recursive: true });
+    fs.mkdirSync(cliHomeDir, { recursive: true });
+    await wait(260);
+    const beforeNoiseEvents = extEvents;
+    fs.writeFileSync(path.join(agyIdeDir, 'antigravity_state.pbtxt'), 'agent_onboarding_completed: 2\n');
+    fs.writeFileSync(path.join(cliHomeDir, 'session.txt'), 'cli-noise');
+    await wait(260);
+    assert.equal(
+      extEvents,
+      beforeNoiseEvents,
+      'antigravity_state.pbtxt and isolated cli-home writes must not trigger spurious CredentialWatcher wakes'
+    );
+
+    // Committed cut signal arriving DURING mute must preserve fast delivery once unmuted via shortenMute!
+    const beforeMutedSigEvents = extEvents;
+    watcher.muteFor(8000);
+    fs.writeFileSync(
+      sigPath,
+      JSON.stringify({ id: 'sig-watch-muted-2', originWindowId: 'w2', originPid: process.pid, targetEmail: 'c@charlier.dev', committed: true, createdAt: Date.now() })
+    );
+    await wait(80);
+    watcher.shortenMute(60);
+    await wait(260);
+    assert.ok(
+      extEvents > beforeMutedSigEvents,
+      'fast cut signal arriving during mute must deliver quickly after shortenMute'
+    );
+
+    // Profile metadata.json writes must trigger lightweight onMetadataChanged WITHOUT waking auth-switch onChange!
+    const profMetaPath = path.join(charlier, 'profiles', 'p1', 'metadata.json');
+    fs.writeFileSync(profMetaPath, JSON.stringify({ id: 'p1', cachedQuota: { gemini: '90%', updatedAt: 100 } }));
+    await wait(260);
+    const beforeMetaExt = extEvents;
+    const beforeMetaCount = metaEvents;
+    fs.writeFileSync(profMetaPath, JSON.stringify({ id: 'p1', cachedQuota: { gemini: '64%', updatedAt: 200 } }));
+    await wait(300);
+    assert.equal(extEvents, beforeMetaExt, 'metadata.json writes must NOT fire auth-switch onChange');
+    assert.ok(metaEvents > beforeMetaCount, 'metadata.json writes MUST fire lightweight onMetadataChanged for cross-window usage sync');
   } finally {
     watcher.dispose();
     fs.rmSync(root, { recursive: true, force: true });

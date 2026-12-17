@@ -66,9 +66,27 @@ test('Windows native N-API wincred addon roundtrips UTF-8 JSON on dummy target',
   }
 });
 
-test('Linux D-Bus session check and delete guard behave cleanly without secret-tool', () => {
+test('Linux D-Bus session check, go-keyring 2-attribute store schema, and delete guard behave cleanly without secret-tool', () => {
   const src = fs.readFileSync(path.join(root, 'src', 'keyring.ts'), 'utf8');
   assert.match(src, /if \(platform === 'linux'\)[\s\S]*if \(!hasLinuxDbusSession\(\)\) return false;[\s\S]*let cleared = false/);
+  assert.equal(
+    src.includes("'store', '--label=Antigravity', 'service', SERVICE_NAME, 'username', ACCOUNT_NAME, 'account', ACCOUNT_NAME"),
+    false,
+    'Linux secret-tool store must match zalando/go-keyring 2-attribute schema ({service, username}) instead of creating a 3-attribute duplicate'
+  );
+  assert.match(
+    src,
+    /\['store',\s*'--label=Antigravity',\s*'service',\s*SERVICE_NAME,\s*'username',\s*ACCOUNT_NAME\]/
+  );
+  assert.match(
+    src,
+    /\['clear',\s*'service',\s*SERVICE_NAME,\s*'username',\s*ACCOUNT_NAME\]/
+  );
+  assert.equal(
+    src.includes("'clear', 'service', SERVICE_NAME, 'username', ACCOUNT_NAME, 'account', ACCOUNT_NAME"),
+    false,
+    'pre-store clear must use 2-attribute subset match ({service, username}) so agy go-keyring and xdg:schema duplicates are removed'
+  );
   const result = esbuild.buildSync({
     entryPoints: [path.join(root, 'src', 'keyring.ts')],
     bundle: true,
@@ -88,5 +106,21 @@ test('Linux D-Bus session check and delete guard behave cleanly without secret-t
     path.join(root, 'dist')
   );
   assert.equal(mod.exports.hasLinuxDbusSession({}), false);
+  assert.equal(mod.exports.hasLinuxDbusSession({ DBUS_SESSION_BUS_ADDRESS: '   ' }), false);
   assert.equal(mod.exports.hasLinuxDbusSession({ DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' }), true);
+  assert.match(
+    src,
+    /for \(const attr of \['username', 'account'\]\)/,
+    'Linux write() must clear both username and account schemas before storing'
+  );
+  assert.match(
+    src,
+    /\['clear', 'service', SERVICE_NAME, 'account', ACCOUNT_NAME\]/,
+    'Linux writeAsync() must also clear shadowed account schema entries'
+  );
+  assert.match(
+    src,
+    /if \(err1\?\.code === 'ENOENT'\)[\s\S]*this\.lastLinuxSecretToolMissing = true/,
+    'Linux deleteAsync() must record ENOENT on lastLinuxSecretToolMissing'
+  );
 });

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Vault } from './vault';
+import { Vault, getAntigravityCutSignalPath } from './vault';
 import { UIController } from './ui';
 import { CredentialWatcher } from './watcher';
 import { KeyringManager } from './keyring';
@@ -9,7 +9,11 @@ import { QuotaService } from './quota';
 import { CodexVault, CodexQuotaService } from './codex';
 import { CharlierSidebarProvider } from './sidebar';
 import { confirmGeneralExtensionHostRestart } from './providers';
-import { detectProviderFromTerminalCommand, sortProfilesForDisplay } from './quota-values';
+import {
+  detectProviderFromTerminalCommand,
+  formatPlanBadgeLabel,
+  sortProfilesForDisplay
+} from './quota-values';
 import {
   getActiveCodexAuthPath,
   getActiveGoogleAccountsPath,
@@ -88,17 +92,24 @@ function detectProviderFromToken(raw: string): ActiveProviderId | null {
   return null;
 }
 
+function isAntigravityArtifactFileUri(uri: any): boolean {
+  if (!uri || typeof uri !== 'object') return false;
+  const scheme = String(uri.scheme || '').toLowerCase();
+  const uriPath = String(uri.path || uri.fsPath || '');
+  return (
+    scheme === 'file' &&
+    /[\\/]\.gemini[\\/](?:antigravity|antigravity-ide)[\\/](?:brain|annotations|conversations)[\\/]/i.test(
+      uriPath
+    )
+  );
+}
+
 export function detectProviderFromUri(uri: any): ActiveProviderId | null {
   if (!uri || typeof uri !== 'object') return null;
   const scheme = String(uri.scheme || '').toLowerCase();
   const uriPath = String(uri.path || uri.fsPath || '');
   if (scheme === 'file' || scheme === 'untitled') {
-    if (
-      scheme === 'file' &&
-      /[\\/]\.gemini[\\/](?:antigravity|antigravity-ide)[\\/](?:brain|annotations|conversations)[\\/]/i.test(
-        uriPath
-      )
-    ) {
+    if (isAntigravityArtifactFileUri(uri)) {
       return 'antigravity';
     }
     return null;
@@ -107,6 +118,20 @@ export function detectProviderFromUri(uri: any): ActiveProviderId | null {
     detectProviderFromToken(scheme) ||
     detectProviderFromToken(uri.authority || '') ||
     (scheme === 'output' ? detectProviderFromToken(uriPath) : null)
+  );
+}
+
+function isAntigravityArtifactTab(tab: vscode.Tab | undefined): boolean {
+  const input = (tab as any)?.input;
+  if (!input || typeof input !== 'object') return false;
+  if (typeof input.viewType === 'string' && detectProviderFromToken(input.viewType)) {
+    return false;
+  }
+  return Boolean(
+    isAntigravityArtifactFileUri(input.uri) ||
+      isAntigravityArtifactFileUri(input.sourceUri) ||
+      isAntigravityArtifactFileUri(input.modified) ||
+      isAntigravityArtifactFileUri(input.original)
   );
 }
 
@@ -221,7 +246,18 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   let lastWatcherCodexStat = statToken(getActiveCodexAuthPath());
+  let lastWatcherAgyFp: string | null = null;
   let lastFocusFingerprint: string | null = null;
+  const readFailoverRailKey = (): string => {
+    try {
+      const ag = vaultInstance?.getFailoverRail('antigravity');
+      const cx = vaultInstance?.getFailoverRail('codex');
+      return `${ag?.enabled ? '1' : '0'}:${(ag?.queue || []).join(',')}|${cx?.enabled ? '1' : '0'}:${(cx?.queue || []).join(',')}`;
+    } catch {
+      return '0:|0:';
+    }
+  };
+  let lastWatchedRailKey = readFailoverRailKey();
 
   const getActiveStorageStats = (): string => {
     if (!uiController?.isAwaitingNewLogin()) return '';
@@ -237,7 +273,25 @@ export function activate(context: vscode.ExtensionContext): void {
     return stats.join(';');
   };
 
-  const captureAuthFingerprint = async (): Promise<string> => {
+  const readCommittedAgyCutSignalToken = (): string => {
+    try {
+      const sigPath = getAntigravityCutSignalPath();
+      if (!fs.existsSync(sigPath)) return '';
+      const parsed = JSON.parse(fs.readFileSync(sigPath, 'utf8'));
+      if (!parsed || typeof parsed.id !== 'string' || !parsed.id || parsed.committed !== true) {
+        return '';
+      }
+      return `${parsed.id}:1`;
+    } catch {
+      return '';
+    }
+  };
+
+  const captureAuthFingerprint = async (): Promise<{
+    full: string;
+    agy: string;
+    codex: string;
+  }> => {
     const [agyLive, codexLive] = await Promise.all([
       vaultInstance
         ? vaultInstance.getLiveSessionInfoAsync().catch(() => null)
@@ -253,30 +307,125 @@ export function activate(context: vscode.ExtensionContext): void {
         daemonIdentity = `${peeked.email}:${peeked.authStatus || 'ok'}`;
       }
     }
-    return [
+    const agy = [
       agyLive?.email || '',
       daemonIdentity,
       agyLive?.tokenExpiryDate || '',
       agyLive?.hasOAuthCreds ? '1' : '0',
       statToken(getActiveOAuthCredsPath()),
       statToken(getActiveGoogleAccountsPath()),
-      getActiveStorageStats(),
+      statToken(path.join(path.dirname(getActiveOAuthCredsPath()), 'jetski-standalone-oauth-token')),
+      readCommittedAgyCutSignalToken(),
+      getActiveStorageStats()
+    ].join('|');
+    const codex = [
+      statToken(getActiveCodexAuthPath()),
       codexLive?.accountId || '',
       codexLive?.email || '',
       codexLive?.tokenExpiryDate || '',
-      codexLive?.hasOAuthCreds ? '1' : '0',
-      statToken(getActiveCodexAuthPath())
+      codexLive?.hasOAuthCreds ? '1' : '0'
     ].join('|');
+    return {
+      full: `${agy}||${codex}`,
+      agy,
+      codex
+    };
   };
 
   let fingerprintEpoch = 0;
 
+  const getCodexWatchToken = (): string => {
+    const stat = statToken(getActiveCodexAuthPath());
+    const live = codexVaultInstance?.getLiveSessionInfo?.();
+    return `${stat}|${live?.accountId || ''}|${live?.email || ''}|${live?.tokenExpiryDate || ''}|${live?.hasOAuthCreds ? '1' : '0'}`;
+  };
+
   const refreshBaselineFingerprints = async (): Promise<void> => {
     const epoch = ++fingerprintEpoch;
-    lastWatcherCodexStat = statToken(getActiveCodexAuthPath());
+    lastWatcherCodexStat = getCodexWatchToken();
+    lastWatchedRailKey = readFailoverRailKey();
     const fp = await captureAuthFingerprint().catch(() => null);
     if (fp !== null && epoch === fingerprintEpoch) {
-      lastFocusFingerprint = fp;
+      lastFocusFingerprint = fp.full;
+      lastWatcherAgyFp = fp.agy;
+      lastWatcherCodexStat = fp.codex;
+    }
+  };
+
+  const processExternalFingerprintChange = async (
+    nextFp: { full: string; agy: string; codex: string }
+  ): Promise<void> => {
+    const codexChanged = nextFp.codex !== lastWatcherCodexStat;
+    const agyChanged =
+      lastWatcherAgyFp === null ? !codexChanged : nextFp.agy !== lastWatcherAgyFp;
+    lastFocusFingerprint = nextFp.full;
+    lastWatcherAgyFp = nextFp.agy;
+    lastWatcherCodexStat = nextFp.codex;
+    lastWatchedRailKey = readFailoverRailKey();
+
+    let codexSyncResult: 'swapped' | 'deferred' | false = false;
+    let agySyncResult: 'synced' | 'deferred' | false = false;
+
+    if (codexChanged) {
+      if (codexVaultInstance && codexQuotaService) {
+        codexSyncResult = await codexQuotaService
+          .syncExternalAuthChange(codexVaultInstance, {
+            onWillSync: (mode) => {
+              if (mode === 'swapped') {
+                codexQuotaService?.invalidateCache();
+              }
+              uiController?.handleExternalCodexAuthSwitched?.();
+            }
+          })
+          .catch(() => {
+            codexQuotaService?.invalidateCache();
+            return false as const;
+          });
+        if (codexSyncResult === false) {
+          codexQuotaService?.invalidateCache();
+        }
+      } else {
+        codexQuotaService?.invalidateCache();
+      }
+      // Single-pass Cockpit update AFTER external sync classifies idle vs busy so sibling
+      // windows never flicker Account B before pinning Account A + `Syncing -> B`.
+      uiController?.scheduleUpdate(20, true);
+      if (
+        codexSyncResult !== 'deferred' &&
+        !codexQuotaService?.getPendingExternalAuthSync?.()
+      ) {
+        uiController?.scheduleUpdate(60, false);
+      }
+    }
+
+    if (agyChanged) {
+      agySyncResult = uiController?.handleExternalAntigravityAuthSwitched
+        ? await Promise.resolve(uiController.handleExternalAntigravityAuthSwitched()).catch(
+            () => false as const
+          )
+        : false;
+      if (agySyncResult !== 'deferred') {
+        quotaService?.invalidate();
+      }
+      // Single-pass Cockpit update AFTER external sync resolves:
+      // - 'deferred': Window B stays pinned on Account A in RAM with `Syncing -> B` (no live B poll)
+      // - 'synced': fast cached B paint now; onHydrated refreshes live B once HasAuthToken settles
+      // - false (same-email OAuth refresh or Codex-only window): fast repaint + live poll only when active
+      uiController?.scheduleUpdate(20, true);
+      if (
+        agySyncResult === false &&
+        uiController?.getSelectedProvider() === 'antigravity' &&
+        !uiController?.getPendingAntigravityExternalSync?.()
+      ) {
+        uiController?.scheduleUpdate(60, false);
+      }
+    }
+
+    if (codexChanged && codexSyncResult !== 'deferred') {
+      uiController?.checkForNewUnsavedAccount('codex');
+    }
+    if (agyChanged && agySyncResult !== 'deferred') {
+      uiController?.checkForNewUnsavedAccount('antigravity');
     }
   };
 
@@ -300,58 +449,74 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         if (
           lastFocusFingerprint !== null &&
-          nextFp === lastFocusFingerprint
+          nextFp.full === lastFocusFingerprint
         ) {
+          const nextRailKey = readFailoverRailKey();
+          if (nextRailKey !== lastWatchedRailKey) {
+            lastWatchedRailKey = nextRailKey;
+            uiController?.scheduleUpdate(30, true);
+          }
           return;
         }
-        lastFocusFingerprint = nextFp;
-        const curCodexStat = statToken(getActiveCodexAuthPath());
-        const codexChanged = curCodexStat !== lastWatcherCodexStat;
-        lastWatcherCodexStat = curCodexStat;
-        if (codexChanged) {
-          codexQuotaService?.invalidateCache();
-          if (codexVaultInstance) {
-            codexQuotaService
-              ?.syncExternalAuthChange(codexVaultInstance)
-              .catch(() => {});
-          }
-        } else {
-          quotaService?.invalidate();
-        }
-        uiController?.scheduleUpdate(30, true);
-        if (codexChanged && uiController?.getSelectedProvider() === 'codex') {
-          uiController?.scheduleUpdate(60, false);
-        } else if (!codexChanged && uiController?.getSelectedProvider() === 'antigravity') {
-          uiController?.scheduleUpdate(60, false);
-        }
-        uiController?.checkForNewUnsavedAccount(
-          codexChanged ? 'codex' : 'antigravity'
-        );
+        await processExternalFingerprintChange(nextFp);
       })();
     },
     {
       shouldWatchIdeStorage: () => Boolean(uiController?.isAwaitingNewLogin()),
       antigravityActivitySubdirs,
+      onMetadataChanged: () => {
+        uiController?.handleExternalMetadataSync?.();
+      },
       onAntigravityActivity: (info) => {
-        if (vscode.window.state?.focused === false) {
-          return;
-        }
+        const focused = vscode.window.state?.focused !== false;
+        const armedBgRelay = Boolean(
+          !focused && uiController?.isAntigravityRelayBackgroundMonitorActive?.()
+        );
+        const classifier = (quotaService as any)?.classifyAntigravityActivityForWindow;
         const verifier = quotaService?.isAntigravityActivityOwnedByWindow;
-        if (typeof verifier === 'function') {
-          void quotaService!
-            .isAntigravityActivityOwnedByWindow(info)
-            .then((owned) => {
-              if (!owned || vscode.window.state?.focused === false) {
+        if (typeof classifier === 'function' || typeof verifier === 'function') {
+          const checkPromise: Promise<{ owned: boolean; activeForFocus: boolean }> =
+            typeof classifier === 'function'
+              ? classifier.call(quotaService, info)
+              : Promise.resolve(verifier!.call(quotaService, info)).then((owned) => ({
+                  owned: Boolean(owned),
+                  activeForFocus: Boolean(owned)
+                }));
+          void checkPromise
+            .then(({ owned, activeForFocus }) => {
+              if (!owned) {
                 return;
               }
-              uiController?.handleFocusSignal('antigravity', 'stream');
-              uiController?.handleProviderActivity('antigravity', 'stream');
+              const stillFocused = vscode.window.state?.focused !== false;
+              if (stillFocused) {
+                if (activeForFocus) {
+                  uiController?.handleFocusSignal('antigravity', 'stream');
+                }
+                uiController?.handleProviderActivity(
+                  'antigravity',
+                  'stream',
+                  activeForFocus ? undefined : { unfocusedOwned: true }
+                );
+              } else {
+                // Unfocused window whose own local agy hub is actively running a conversation:
+                // keep live usage + Relay synced without hijacking focus/selected deck.
+                uiController?.handleProviderActivity('antigravity', 'stream', {
+                  unfocusedRelay: uiController?.isAntigravityRelayBackgroundMonitorActive?.(),
+                  unfocusedOwned: true
+                });
+              }
             })
             .catch(() => {});
           return;
         }
-        uiController?.handleFocusSignal('antigravity', 'stream');
-        uiController?.handleProviderActivity('antigravity', 'stream');
+        if (focused) {
+          uiController?.handleFocusSignal('antigravity', 'stream');
+          uiController?.handleProviderActivity('antigravity', 'stream');
+        } else if (armedBgRelay) {
+          uiController?.handleProviderActivity('antigravity', 'stream', {
+            unfocusedRelay: true
+          });
+        }
       }
     }
   );
@@ -389,6 +554,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
+  // Arm Codex stdout observer immediately at 0ms so pre-switch mid-turn turns are caught
+  // from the very first turn, with bounded retries for lazy openai.chatgpt startup.
+  ensureCodexObserverArmed();
+
   startupHeartbeatTimer = setTimeout(() => {
     startupHeartbeatTimer = null;
     ensureCodexObserverArmed();
@@ -413,6 +582,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (focusSecondFollowUpTimer) clearTimeout(focusSecondFollowUpTimer);
       if (focusThirdFollowUpTimer) clearTimeout(focusThirdFollowUpTimer);
       ensureCodexObserverArmed();
+      probeActiveFocusSurface();
 
       const probeFocusState = async () => {
         if (uiController?.isSwitchInFlightOrSuppressed()) {
@@ -427,31 +597,16 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         if (
           lastFocusFingerprint !== null &&
-          nextFp === lastFocusFingerprint
+          nextFp.full === lastFocusFingerprint
         ) {
+          const nextRailKey = readFailoverRailKey();
+          if (nextRailKey !== lastWatchedRailKey) {
+            lastWatchedRailKey = nextRailKey;
+            uiController?.scheduleUpdate(30, true);
+          }
           return;
         }
-        lastFocusFingerprint = nextFp;
-        const curCodexStat = statToken(getActiveCodexAuthPath());
-        const codexChanged = curCodexStat !== lastWatcherCodexStat;
-        lastWatcherCodexStat = curCodexStat;
-        if (codexChanged) {
-          codexQuotaService?.invalidateCache();
-          if (codexVaultInstance) {
-            codexQuotaService
-              ?.syncExternalAuthChange(codexVaultInstance)
-              .catch(() => {});
-          }
-        } else {
-          quotaService?.invalidate();
-        }
-        uiController?.scheduleUpdate(30, true);
-        if (codexChanged && uiController?.getSelectedProvider() === 'codex') {
-          uiController?.scheduleUpdate(60, false);
-        } else if (!codexChanged && uiController?.getSelectedProvider() === 'antigravity') {
-          uiController?.scheduleUpdate(60, false);
-        }
-        uiController?.checkForNewUnsavedAccount();
+        await processExternalFingerprintChange(nextFp);
       };
 
       void probeFocusState();
@@ -507,7 +662,10 @@ export function activate(context: vscode.ExtensionContext): void {
         if (e.affectsConfiguration('charlier.autoRefreshInterval')) {
           uiController?.reconfigureAutoRefresh();
         }
-        if (e.affectsConfiguration('charlier.showStatusBarQuota')) {
+        if (
+          e.affectsConfiguration('charlier.showStatusBarQuota') ||
+          e.affectsConfiguration('charlier.autoFailoverThreshold')
+        ) {
           uiController?.scheduleUpdate(30, true);
         }
       })
@@ -524,11 +682,14 @@ export function activate(context: vscode.ExtensionContext): void {
     focusAutoSwitchSubs.push(
       tabGroupsApi.onDidChangeTabGroups(() => {
         if (vscode.window.state?.focused === false) return;
-        const provider = detectProviderFromTab(
-          tabGroupsApi.activeTabGroup?.activeTab
-        );
+        const activeTab = tabGroupsApi.activeTabGroup?.activeTab;
+        const provider = detectProviderFromTab(activeTab);
         if (provider) {
-          uiController?.handleFocusSignal(provider, 'editor');
+          const source =
+            provider === 'antigravity' && isAntigravityArtifactTab(activeTab)
+              ? 'artifact'
+              : 'editor';
+          uiController?.handleFocusSignal(provider, source);
         }
       })
     );
@@ -559,7 +720,11 @@ export function activate(context: vscode.ExtensionContext): void {
           }
           const provider = detectProviderFromTab(activeTab);
           if (provider) {
-            uiController?.handleFocusSignal(provider, 'editor');
+            const source =
+              provider === 'antigravity' && isAntigravityArtifactTab(activeTab)
+                ? 'artifact'
+                : 'editor';
+            uiController?.handleFocusSignal(provider, source);
           }
         }
       )
@@ -581,7 +746,11 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!uri) return;
         const provider = detectProviderFromUri(uri);
         if (provider) {
-          uiController?.handleFocusSignal(provider, 'editor');
+          const source =
+            provider === 'antigravity' && isAntigravityArtifactFileUri(uri)
+              ? 'artifact'
+              : 'editor';
+          uiController?.handleFocusSignal(provider, source);
         }
       })
     );
@@ -591,16 +760,34 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.onDidChangeVisibleTextEditors((editors) => {
         ensureCodexObserverArmed();
         if (vscode.window.state?.focused === false) return;
+        const activeTab = tabGroupsApi?.activeTabGroup?.activeTab;
+        const activeTabProvider = activeTab ? detectProviderFromTab(activeTab) : null;
+        if (activeTabProvider) {
+          const source =
+            activeTabProvider === 'antigravity' && isAntigravityArtifactTab(activeTab)
+              ? 'artifact'
+              : 'editor';
+          uiController?.handleFocusSignal(activeTabProvider, source);
+          return;
+        }
         const activeUri = vscode.window.activeTextEditor?.document?.uri;
         const activeProvider = activeUri ? detectProviderFromUri(activeUri) : null;
         if (activeProvider) {
-          uiController?.handleFocusSignal(activeProvider, 'editor');
+          const source =
+            activeProvider === 'antigravity' && isAntigravityArtifactFileUri(activeUri)
+              ? 'artifact'
+              : 'editor';
+          uiController?.handleFocusSignal(activeProvider, source);
           return;
         }
-        // Only fall back to non-active visible editors when no regular text editor is active
-        // (e.g. Output channel opened without an active code tab), and never let a background
-        // `.gemini/.../brain/` split pane hijack focus while editing regular workspace files.
-        if (!activeUri) {
+        const activeTabInput = (activeTab as any)?.input;
+        const activeTabIsWebview = Boolean(
+          activeTabInput && typeof activeTabInput.viewType === 'string'
+        );
+        // Only fall back to non-active visible editors when no regular text editor or webview tab
+        // is active (e.g. Output channel opened without an active tab), and never let a background
+        // `.gemini/.../brain/` or split pane hijack focus while editing regular files or Codex panels.
+        if (!activeUri && !activeTabIsWebview) {
           for (const ed of editors) {
             const edUri = ed?.document?.uri;
             if (!edUri || isFileOrUntitledUri(edUri)) continue;
@@ -623,6 +810,48 @@ export function activate(context: vscode.ExtensionContext): void {
   }
   const terminalProviderMap = new WeakMap<vscode.Terminal, ActiveProviderId>();
   let lastClosedTerminalAt = 0;
+  const detectProviderFromTerminal = (
+    terminal: vscode.Terminal | undefined
+  ): ActiveProviderId | null => {
+    if (!terminal) return null;
+    const mapped = terminalProviderMap.get(terminal);
+    if (mapped) return mapped;
+    const nameLower = (terminal.name || '').trim().toLowerCase();
+    if (/^(?:codex|charlier\s*·\s*codex)(\b|$)/.test(nameLower)) {
+      return 'codex';
+    }
+    if (/^(?:agy|antigravity|charlier\s*·\s*antigravity)(\b|$)/.test(nameLower)) {
+      return 'antigravity';
+    }
+    return null;
+  };
+  const probeActiveFocusSurface = (): void => {
+    if (vscode.window.state?.focused === false) return;
+    const activeTab = tabGroupsApi?.activeTabGroup?.activeTab;
+    const tabProvider = activeTab ? detectProviderFromTab(activeTab) : null;
+    if (tabProvider) {
+      const source =
+        tabProvider === 'antigravity' && isAntigravityArtifactTab(activeTab)
+          ? 'artifact'
+          : 'editor';
+      uiController?.handleFocusSignal(tabProvider, source);
+      return;
+    }
+    const activeUri = vscode.window.activeTextEditor?.document?.uri;
+    const editorProvider = activeUri ? detectProviderFromUri(activeUri) : null;
+    if (editorProvider) {
+      const source =
+        editorProvider === 'antigravity' && isAntigravityArtifactFileUri(activeUri)
+          ? 'artifact'
+          : 'editor';
+      uiController?.handleFocusSignal(editorProvider, source);
+      return;
+    }
+    const termProvider = detectProviderFromTerminal(vscode.window.activeTerminal);
+    if (termProvider) {
+      uiController?.handleFocusSignal(termProvider, 'terminal');
+    }
+  };
   uiController.attachCliTerminalLaunchedListener?.((term, provider) => {
     terminalProviderMap.set(term, provider);
   });
@@ -634,7 +863,15 @@ export function activate(context: vscode.ExtensionContext): void {
         if (event?.terminal) {
           uiController?.handleTerminalCommandStarted(event.terminal, cmd);
         }
-        const detected = detectProviderFromTerminalCommand(cmd);
+        const cfgCodexExe = String(
+          vscode.workspace
+            ?.getConfiguration?.('chatgpt')
+            ?.get<string>('cliExecutable', '') || ''
+        ).trim();
+        const extraBinNames = cfgCodexExe
+          ? { codex: path.basename(cfgCodexExe) }
+          : undefined;
+        const detected = detectProviderFromTerminalCommand(cmd, 0, extraBinNames);
         if (detected && event?.terminal) {
           terminalProviderMap.set(event.terminal, detected);
           if (vscode.window.state?.focused !== false) {
@@ -651,16 +888,9 @@ export function activate(context: vscode.ExtensionContext): void {
         uiController?.noteUserActivity();
         if (vscode.window.state?.focused === false) return;
         if (Date.now() - lastClosedTerminalAt < 400) return;
-        const mapped = terminalProviderMap.get(terminal);
-        if (mapped) {
-          uiController?.handleFocusSignal(mapped, 'terminal');
-          return;
-        }
-        const nameLower = (terminal.name || '').trim().toLowerCase();
-        if (/^(?:codex|charlier\s*·\s*codex)(\b|$)/.test(nameLower)) {
-          uiController?.handleFocusSignal('codex', 'terminal');
-        } else if (/^(?:agy|antigravity|charlier\s*·\s*antigravity)(\b|$)/.test(nameLower)) {
-          uiController?.handleFocusSignal('antigravity', 'terminal');
+        const termProvider = detectProviderFromTerminal(terminal);
+        if (termProvider) {
+          uiController?.handleFocusSignal(termProvider, 'terminal');
         }
       })
     );
@@ -687,6 +917,10 @@ export function activate(context: vscode.ExtensionContext): void {
       })
     );
   }
+
+  // Sync this window's deck immediately on activation if a provider tab, editor, or CLI terminal
+  // is already active right after reload (strictly scoped to this focused window).
+  probeActiveFocusSurface();
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -733,14 +967,17 @@ export function activate(context: vscode.ExtensionContext): void {
           const sorted = sortProfilesForDisplay(
             profiles,
             state?.activeCodexProfileId || null,
-            claimedIds
+            claimedIds,
+            null,
+            'codex'
           );
           const picked = await vscode.window.showQuickPick(
             sorted.map((p) => {
-              const plan =
+              const plan = formatPlanBadgeLabel(
                 p.planOverride ||
-                p.cachedQuota?.plan ||
-                (p.authMode === 'apikey' ? 'API_KEY' : 'PLUS');
+                  p.cachedQuota?.plan ||
+                  (p.authMode === 'apikey' ? 'API_KEY' : 'PLUS')
+              );
               const isClaimed = claimedIds?.has(p.id);
               const needsReauth = p.authStatus === 'revoked' || p.authStatus === 'expired';
               const tags = [
@@ -786,11 +1023,7 @@ export function activate(context: vscode.ExtensionContext): void {
       async (arg?: any) => {
         const parsedId = parseCommandStringArg(arg);
         const activeProvider = uiController?.getSelectedProvider() || 'antigravity';
-        const fallbackId =
-          activeProvider === 'codex'
-            ? vaultInstance?.getState().activeCodexProfileId
-            : vaultInstance?.getState().activeProfileId;
-        let targetId = parsedId || fallbackId || null;
+        let targetId: string | null = parsedId || null;
         if (!targetId) {
           const profiles =
             activeProvider === 'codex'
@@ -800,10 +1033,14 @@ export function activate(context: vscode.ExtensionContext): void {
             vscode.window.showInformationMessage('No saved profiles in vault to rename.');
             return;
           }
+          const activeId =
+            activeProvider === 'codex'
+              ? vaultInstance?.getState().activeCodexProfileId
+              : vaultInstance?.getState().activeProfileId;
           const picked = await vscode.window.showQuickPick(
             profiles.map((p) => ({
               label: p.name,
-              description: p.email,
+              description: `${p.email}${p.id === activeId ? ' (Active)' : ''}`,
               id: p.id
             })),
             {
@@ -827,6 +1064,14 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('charlier.verifyAccount', async (arg?: any) => {
       const profileId = parseCommandStringArg(arg);
       await uiController?.handleVerifyAccount(profileId || undefined);
+    }),
+    vscode.commands.registerCommand('charlier.testAutoFailover', async (arg?: any) => {
+      const providerArg = parseCommandStringArg(arg);
+      const providerOverride =
+        providerArg === 'antigravity' || providerArg === 'codex'
+          ? providerArg
+          : undefined;
+      await uiController?.handleTestAutoFailover(providerOverride);
     }),
     vscode.commands.registerCommand('charlier.deleteProfile', async () => {
       await uiController?.handleDelete();

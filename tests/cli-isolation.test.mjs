@@ -30,6 +30,7 @@ const {
   cleanupProfileCliHome,
   prepareAntigravityCliHome,
   prepareCodexCliHome,
+  resolveCliBinary,
   resolveSafeProfileSubdir,
   syncAntigravityCliHomeToVault,
   syncCodexCliHomeToVault
@@ -211,7 +212,7 @@ test('Antigravity CLI isolation emits cross-OS file-store env, materializes toke
     assert.equal(fs.existsSync(path.join(winRes.homeDir, '.gemini', 'skills', 'charlier.md')), true);
     assert.equal(fs.existsSync(path.join(winRes.homeDir, '.gemini', 'antigravity')), false);
 
-    // Newer CLI token refreshes back into vault and clears stale revoked status
+    // Newer CLI token with rotated refresh_token refreshes back into vault and clears stale revoked status
     fs.writeFileSync(
       path.join(profileDir, 'metadata.json'),
       JSON.stringify({ id: profileId, name: 'Standby', email: 'standby@example.test', authStatus: 'revoked', authErrorCode: 'token_revoked' }),
@@ -219,7 +220,7 @@ test('Antigravity CLI isolation emits cross-OS file-store env, materializes toke
     );
     const newerCliToken = JSON.parse(buildAntigravityCliTokenFromOAuth({
       access_token: 'agy-at-2',
-      refresh_token: 'agy-rt-1',
+      refresh_token: 'agy-rt-2',
       expiry_date: 1796000000000
     }, 'standby@example.test'));
     fs.writeFileSync(tokenPath, JSON.stringify(newerCliToken), 'utf8');
@@ -250,10 +251,200 @@ test('Antigravity CLI isolation emits cross-OS file-store env, materializes toke
     assert.equal(syncCodexCliHomeToVault('codex-revoked', sb.roots), true);
     assert.equal(JSON.parse(fs.readFileSync(path.join(codexProfileDir, 'metadata.json'), 'utf8')).authStatus, 'ok');
 
+    // Syncing Codex CLI home with UNCHANGED refresh_token (access-token churn or stale copy) must NOT clear revoked!
+    fs.writeFileSync(
+      path.join(codexProfileDir, 'metadata.json'),
+      JSON.stringify({ id: 'codex-revoked', name: 'Codex Revoked', email: 'c@example.test', provider: 'codex', authStatus: 'revoked', authCheckedAt: Date.now() }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(codexEnv.homeDir, 'auth.json'),
+      JSON.stringify({ tokens: { access_token: 'c-at-3', refresh_token: 'c-rt-2' }, last_refresh: '2026-03-01T00:00:00.000Z' }),
+      'utf8'
+    );
+    assert.equal(syncCodexCliHomeToVault('codex-revoked', sb.roots), true);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(codexProfileDir, 'metadata.json'), 'utf8')).authStatus,
+      'revoked',
+      'unchanged refresh_token must NOT heal revoked Codex profile'
+    );
+
     // Safe cleanup preserves real ~/.ssh
     cleanupProfileCliHome('antigravity', profileId, sb.roots);
     assert.equal(fs.existsSync(winRes.homeDir), false);
     assert.equal(fs.existsSync(path.join(sb.realHome, '.ssh', 'known_hosts')), true);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('prepareCodexCliHome honors custom CODEX_HOME env for config.toml and AGENTS.md mirroring', () => {
+  const sb = makeSandbox();
+  try {
+    const customCodexHome = path.join(sb.root, 'custom-codex-home');
+    fs.mkdirSync(customCodexHome, { recursive: true });
+    fs.writeFileSync(path.join(customCodexHome, 'config.toml'), 'model = "gpt-5.4"\ncli_auth_credentials_store = "keyring"\n', 'utf8');
+    fs.writeFileSync(path.join(customCodexHome, 'AGENTS.md'), '# custom codex rules\n', 'utf8');
+
+    const profDir = path.join(sb.codexProfilesDir, 'custom-home-prof');
+    fs.mkdirSync(profDir, { recursive: true });
+    fs.writeFileSync(path.join(profDir, 'auth.json'), JSON.stringify({ tokens: { access_token: 'at', refresh_token: 'rt' } }), 'utf8');
+
+    const res = prepareCodexCliHome('custom-home-prof', {
+      ...sb.roots,
+      realCodexHomeDir: undefined,
+      env: { CODEX_HOME: customCodexHome }
+    });
+    const stagedConfig = fs.readFileSync(path.join(res.homeDir, 'config.toml'), 'utf8');
+    assert.match(stagedConfig, /model = "gpt-5\.4"/, 'must mirror config.toml from custom CODEX_HOME');
+    assert.match(stagedConfig, /cli_auth_credentials_store = "file"/, 'must override keyring store to file inside isolated CLI home');
+    assert.equal(fs.existsSync(path.join(res.homeDir, 'AGENTS.md')), true, 'must mirror AGENTS.md from custom CODEX_HOME');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('Wave 3 CLI sync hardening: unchanged Antigravity RT preserves revoked and Codex future JWT exp never beats newer vault last_refresh', () => {
+  const sb = makeSandbox();
+  try {
+    // 1. Antigravity CLI home sync with UNCHANGED refresh_token (access_token churn only) must NOT clear revoked
+    const agyId = 'agy-revoked-keep';
+    const agyDir = path.join(sb.profilesDir, agyId);
+    fs.mkdirSync(agyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agyDir, 'metadata.json'),
+      JSON.stringify({ id: agyId, name: 'Agy Revoked', email: 'rev@charlier.dev', authStatus: 'revoked', authCheckedAt: Date.now() }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(agyDir, 'keyring_credential.json'),
+      JSON.stringify({
+        token: { access_token: 'at-1', refresh_token: 'rt-same', expiry: '2026-12-01T00:00:00.000Z' },
+        email: 'rev@charlier.dev'
+      }),
+      'utf8'
+    );
+    const agyEnv = prepareAntigravityCliHome(agyId, sb.roots);
+    const cliTokPath = path.join(agyEnv.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    fs.writeFileSync(
+      cliTokPath,
+      JSON.stringify({
+        token: { access_token: 'at-2', refresh_token: 'rt-same', expiry: '2026-12-02T00:00:00.000Z' },
+        email: 'rev@charlier.dev'
+      }),
+      'utf8'
+    );
+    assert.equal(syncAntigravityCliHomeToVault(agyId, sb.roots), true);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(agyDir, 'metadata.json'), 'utf8')).authStatus,
+      'revoked',
+      'unchanged Antigravity refresh_token must NOT clear revoked authStatus'
+    );
+
+    // 2. Codex CLI auth with missing last_refresh/iat and a far-future JWT exp must NOT overwrite newer vault auth
+    const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+    const futureExpSec = Math.floor((Date.now() + 30 * 86_400_000) / 1000);
+    const expOnlyJwt = `${b64({ alg: 'none' })}.${b64({ exp: futureExpSec })}.sig`;
+    const cxId = 'cx-exp-guard';
+    const cxDir = path.join(sb.codexProfilesDir, cxId);
+    fs.mkdirSync(cxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cxDir, 'metadata.json'),
+      JSON.stringify({ id: cxId, name: 'Cx Fresh', email: 'fresh@charlier.dev', provider: 'codex' }),
+      'utf8'
+    );
+    const vaultAuthPath = path.join(cxDir, 'auth.json');
+    fs.writeFileSync(
+      vaultAuthPath,
+      JSON.stringify({
+        tokens: { access_token: 'vault-new-at', refresh_token: 'vault-new-rt' },
+        last_refresh: new Date(Date.now() + 5_000).toISOString()
+      }),
+      'utf8'
+    );
+    const cxEnv = prepareCodexCliHome(cxId, sb.roots);
+    const cliAuthPath = path.join(cxEnv.homeDir, 'auth.json');
+    fs.writeFileSync(
+      cliAuthPath,
+      JSON.stringify({
+        tokens: { access_token: expOnlyJwt, refresh_token: 'cli-stale-rt' }
+      }),
+      'utf8'
+    );
+    // Backdate CLI file mtime so vault last_refresh is genuinely newer
+    const oldDate = new Date(Date.now() - 60_000);
+    fs.utimesSync(cliAuthPath, oldDate, oldDate);
+
+    assert.equal(syncCodexCliHomeToVault(cxId, sb.roots), false, 'future JWT exp must NOT make stale CLI auth look fresher than vault last_refresh');
+    const afterVault = JSON.parse(fs.readFileSync(vaultAuthPath, 'utf8'));
+    assert.equal(afterVault.tokens.refresh_token, 'vault-new-rt');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('Custom configured CLI prepends ahead of earlier PATH entries and Antigravity CLI sync respects oauth_creds.json without keyring_credential.json', () => {
+  const sb = makeSandbox();
+  try {
+    // 1. Custom chatgpt.cliExecutable in a dir that appears LATER in PATH must still be prepended to FRONT of PATH
+    const dirA = path.join(sb.root, 'bin-a');
+    const dirB = path.join(sb.root, 'bin-b');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    const binName = process.platform === 'win32' ? 'codex.exe' : 'codex';
+    const binA = path.join(dirA, binName);
+    const binB = path.join(dirB, binName);
+    fs.writeFileSync(binA, 'a');
+    fs.writeFileSync(binB, 'b');
+    if (process.platform !== 'win32') {
+      fs.chmodSync(binA, 0o755);
+      fs.chmodSync(binB, 0o755);
+    }
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const resolved = resolveCliBinary('codex', {
+      configuredExecutable: binB,
+      env: { PATH: `${dirA}${sep}${dirB}` }
+    });
+    assert.equal(resolved?.source, 'config');
+    assert.equal(resolved?.executablePath, binB);
+    assert.ok(
+      (resolved?.pathOverride?.PATH || '').startsWith(`${dirB}${sep}`),
+      'configured executable dir must be moved to front of PATH so earlier PATH binaries cannot shadow it'
+    );
+
+    // 2. syncAntigravityCliHomeToVault must not overwrite newer vault oauth_creds.json when keyring_credential.json is absent
+    const agyId = 'agy-oauth-only';
+    const profDir = path.join(sb.roots.profilesDir, agyId);
+    fs.mkdirSync(profDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(profDir, 'metadata.json'),
+      JSON.stringify({ id: agyId, name: 'OAuth Only', email: 'oa@charlier.dev' })
+    );
+    const futureNew = Date.now() + 3600_000;
+    const futureOld = Date.now() + 600_000;
+    const vaultOAuthPath = path.join(profDir, 'oauth_creds.json');
+    fs.writeFileSync(
+      vaultOAuthPath,
+      JSON.stringify({ access_token: 'vault-newer-at', refresh_token: 'vault-newer-rt', expiry_date: futureNew })
+    );
+
+    const cliTokenDir = path.join(sb.roots.charlierDir, 'cli-homes', 'antigravity', agyId, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(cliTokenDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliTokenDir, 'antigravity-oauth-token'),
+      JSON.stringify({
+        email: 'oa@charlier.dev',
+        token: { access_token: 'cli-older-at', refresh_token: 'cli-older-rt', expiry: new Date(futureOld).toISOString() }
+      })
+    );
+
+    assert.equal(
+      syncAntigravityCliHomeToVault(agyId, sb.roots),
+      false,
+      'older CLI-home token must not overwrite newer vault oauth_creds.json when keyring_credential.json is absent'
+    );
+    const vaultAfter = JSON.parse(fs.readFileSync(vaultOAuthPath, 'utf8'));
+    assert.equal(vaultAfter.access_token, 'vault-newer-at');
   } finally {
     sb.cleanup();
   }

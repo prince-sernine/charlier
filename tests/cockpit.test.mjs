@@ -161,6 +161,9 @@ test('unsaved and unidentified sessions never receive destructive hero actions',
   const unidentified = state('codex', [], null, 'unidentified');
   assert.match(html(unidentified), /account identity is unavailable/);
   assert.doesNotMatch(html(unidentified), /data-action="SAVE_ACTIVE"/);
+  const emptyCodex = state('codex', [], null, 'none');
+  assert.match(html(emptyCodex), /No active Codex account signed in\./);
+  assert.doesNotMatch(html(emptyCodex), /~\/\.codex\/auth\.json/);
 });
 
 test('search appears at six saved accounts and filters only roster cards', () => {
@@ -494,7 +497,7 @@ test('cockpit renders Best Standby pit-stop banner & NEXT UP tag on degraded her
   };
   const degradedHtml = html(state('codex', [lowCodexHero, freshCodexStandby], 'c-low', 'saved'));
   assert.match(degradedHtml, /data-card-key="hero-pitstop"/);
-  assert.match(degradedHtml, /Low reserve \(5%\)/);
+  assert.match(degradedHtml, /Low 5h pool \(5%\)/);
   assert.match(degradedHtml, /data-action="SWITCH_PROFILE" data-provider="codex" data-profile-id="c-fresh"/);
   assert.match(degradedHtml, /account-card[^>]*is-next-up[\s\S]*data-card-key="c-fresh"[\s\S]*<span class="nextup-tag"[^>]*>NEXT UP<\/span>/);
   assert.match(degradedHtml, /e\.key === '\/'/);
@@ -580,4 +583,372 @@ test('cockpit emits onVisibilityChanged and guards overlapping postMessage deliv
   visible = true;
   visibilityCb();
   assert.deepEqual(visEvents, [true, false, true]);
+});
+
+test('cockpit renders Relay Rail (collapsed OFF, armed chips, CLI shared-quota / Codex PAUSED · CLI cues), eligible-only standby toggles, and HC/responsive CSS', () => {
+  const now = Date.now();
+  const proActive = {
+    ...profile('a-pro', 'antigravity'),
+    planOverride: 'PRO',
+    cachedQuota: { plan: 'PRO', gemini: '80%', claudeGpt: '60%', argon: '--', updatedAt: now }
+  };
+  const ultraStandby = {
+    ...profile('a-ultra', 'antigravity'),
+    name: 'Hortense Ultra',
+    planOverride: 'ULTRA',
+    cachedQuota: { plan: 'ULTRA', gemini: '95%', claudeGpt: '90%', argon: '--', updatedAt: now }
+  };
+  const freeStandby = {
+    ...profile('a-free', 'antigravity'),
+    name: 'Renine Free',
+    planOverride: 'FREE',
+    cachedQuota: { plan: 'FREE', gemini: '100%', claudeGpt: '--', argon: '--', updatedAt: now }
+  };
+  const unverifiedStandby = {
+    ...profile('a-unv', 'antigravity'),
+    name: 'Unverified',
+    authStatus: 'unverified',
+    planOverride: 'PRO'
+  };
+
+  // 1. Omitted when 0 standbys exist
+  const soloHtml = html(state('antigravity', [proActive], 'a-pro', 'saved'));
+  assert.doesNotMatch(soloHtml, /data-card-key="relay-rail"/);
+
+  // 2. Quiet collapsed strip when OFF and empty; + Relay rendered ONLY on eligible Paid card (not Free or unverified)
+  const collapsedHtml = html(
+    state('antigravity', [proActive, ultraStandby, freeStandby, unverifiedStandby], 'a-pro', 'saved')
+  );
+  assert.match(collapsedHtml, /class="relay-rail is-collapsed" data-card-key="relay-rail"/);
+  assert.match(collapsedHtml, /data-card-key="a-ultra"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"[\s\S]*?\+ Relay/);
+  assert.doesNotMatch(collapsedHtml, /data-card-key="a-free"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"/);
+  assert.doesNotMatch(collapsedHtml, /data-card-key="a-unv"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"/);
+
+  // 3. Armed Antigravity rail with CLI CLAIMED standby shows ARMED, #1 chip, CLI badge, and shared-quota cue
+  const agyArmedState = state('antigravity', [proActive, ultraStandby, freeStandby], 'a-pro', 'saved');
+  agyArmedState.antigravity.failoverEnabled = true;
+  agyArmedState.antigravity.failoverQueue = ['a-ultra'];
+  agyArmedState.antigravity.failoverThresholdPct = 5;
+  agyArmedState.antigravity.claimedProfileIds = ['a-ultra'];
+  const agyArmedHtml = html(agyArmedState);
+  assert.match(agyArmedHtml, /class="relay-rail is-armed" data-card-key="relay-rail"/);
+  assert.match(agyArmedHtml, /relay-status-pill is-armed">ARMED</);
+  assert.match(agyArmedHtml, /data-card-key="relay-chip-a-ultra"[\s\S]*?#1[\s\S]*?Hortense Ultra[\s\S]*?relay-chip-note is-warn[^>]*>CLI</);
+  assert.match(agyArmedHtml, /Active CLI shares this quota pool/);
+  assert.match(agyArmedHtml, /data-card-key="a-ultra"[\s\S]*?btn-relay is-queued[^>]*>#1</);
+
+  // 4. Armed Codex rail where queued #1 is later CLI CLAIMED shows PAUSED · CLI chip + RTR info cue
+  const cxActive = {
+    ...profile('c-act', 'codex'),
+    planOverride: 'PLUS',
+    authMode: 'chatgpt',
+    cachedQuota: { plan: 'PLUS', codex5h: '75%', codex7d: '80%', updatedAt: now }
+  };
+  const cxStandby = {
+    ...profile('c-cli', 'codex'),
+    name: 'Victoire CLI',
+    planOverride: 'PRO',
+    authMode: 'chatgpt',
+    cachedQuota: { plan: 'PRO', codex5h: '90%', codex7d: '90%', updatedAt: now }
+  };
+  const cxApi = {
+    ...profile('c-api', 'codex'),
+    name: 'API Key',
+    authMode: 'apikey'
+  };
+  const cxArmedState = state('codex', [cxActive, cxStandby, cxApi], 'c-act', 'saved');
+  cxArmedState.codex.failoverEnabled = true;
+  cxArmedState.codex.failoverQueue = ['c-cli'];
+  cxArmedState.codex.claimedProfileIds = ['c-cli'];
+  const cxArmedHtml = html(cxArmedState);
+  assert.match(cxArmedHtml, /relay-chip-note is-paused[^>]*>PAUSED · CLI</);
+  assert.match(cxArmedHtml, /single-use Refresh Token Rotation/);
+  assert.match(cxArmedHtml, /data-card-key="c-cli"[\s\S]*?btn-relay is-queued is-paused[^>]*>#1 · CLI</);
+  assert.doesNotMatch(cxArmedHtml, /data-card-key="c-api"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"/);
+
+  // 5. CSS includes Relay Rail, High Contrast, responsive rules, and variable --live-cut-duration
+  const fs = nodeRequire('fs');
+  const css = fs.readFileSync('media/cockpit.css', 'utf8');
+  assert.match(css, /\.relay-rail\.is-armed/);
+  assert.match(css, /\.btn-relay\.is-queued/);
+  assert.match(css, /body\.vscode-high-contrast \.relay-rail/);
+  assert.match(css, /--live-cut-duration/);
+  assert.match(css, /\.drain-banner/);
+  assert.match(css, /\.btn-switch\.is-cut-now/);
+
+  // 6. Codex Deferred Turn-Boundary Drain renders keyed .drain-banner + QUEUED / Cut Now card morph
+  const drainState = state('codex', [cxActive, cxStandby], 'c-act', 'saved');
+  drainState.codex.pendingDrain = {
+    targetProfileId: 'c-cli',
+    targetProfileName: 'Victoire CLI',
+    isAutoFailover: false,
+    activeTurnCount: 1
+  };
+  const drainHtml = html(drainState);
+  assert.match(drainHtml, /class="drain-banner" data-card-key="drain-banner"/);
+  assert.match(drainHtml, /Switching<\/strong> -> Victoire CLI after current turn/);
+  assert.match(drainHtml, /data-action="CUT_NOW_CODEX"/);
+  assert.match(drainHtml, /data-action="CANCEL_CODEX_DRAIN"/);
+  assert.match(drainHtml, /data-card-key="c-cli"[\s\S]*?class="queued-tag"[^>]*>QUEUED</);
+  assert.match(drainHtml, /data-card-key="c-cli"[\s\S]*?btn-switch is-cut-now[\s\S]*?Cut Now/);
+});
+
+test('Cockpit renders cap-window dial subtitles (7d cap / 5h cap), labeled Free fallback banner, and single-window layouts without fake 5h gauges', () => {
+  const now = Date.now();
+  const future14h = new Date(now + 14 * 3600_000).toISOString();
+  const future4d = new Date(now + 4 * 86400_000).toISOString();
+
+  // 1. Active Antigravity PRO with Gemini 5h=100%, 7d=14% shows explicit "7d cap" subtitle and "Low Gemini 7d (14%)" banner
+  const activeCap7d = {
+    ...profile('a-cap7d', 'antigravity'),
+    planOverride: 'PRO',
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '14%',
+      gemini5h: '100%',
+      gemini7d: '14%',
+      gemini7dReset: future14h,
+      claudeGpt: '100%',
+      claude5h: '100%',
+      claude7d: '100%',
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const standbyPro28 = {
+    ...profile('a-pro28', 'antigravity'),
+    name: 'Hortense Pro',
+    planOverride: 'PRO',
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '28%',
+      gemini5h: '100%',
+      gemini7d: '28%',
+      claudeGpt: '100%',
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const capFrame = state('antigravity', [activeCap7d, standbyPro28], 'a-cap7d', 'saved');
+  capFrame.antigravity.formatReset = (iso) => (iso === future14h ? '13h 48m' : iso === future4d ? '4d 0h' : '');
+  const capHtml = html(capFrame);
+  assert.match(capHtml, /7d cap · 13h 48m/);
+  assert.match(capHtml, /Low Gemini 7d \(14%\) · Best standby: <strong>Hortense Pro<\/strong> \(28%\)/);
+
+  // 2. Hard 0% on Antigravity PRO with only Free 97% standby labels Free fallback explicitly
+  const activeZero = {
+    ...activeCap7d,
+    id: 'a-zero',
+    cachedQuota: { ...activeCap7d.cachedQuota, gemini: '0%', gemini7d: '0%' }
+  };
+  const freeOnly = {
+    ...profile('a-free97', 'antigravity'),
+    name: 'Charlier Free',
+    planOverride: 'FREE',
+    cachedQuota: { plan: 'FREE', gemini: '97%', gemini7d: '97%', gemini7dReset: future4d, claudeGpt: '--', argon: '--', updatedAt: now }
+  };
+  const fallbackHtml = html(state('antigravity', [activeZero, freeOnly], 'a-zero', 'saved'));
+  assert.match(fallbackHtml, /Gemini 7d depleted \(0%\) · Best standby: <strong>Charlier Free<\/strong> \(Free · 97%\)/);
+
+  // 3. Single-window weekly-only Antigravity profile omits fake 5h Fast Pool row in Hero and drawer
+  const agyWeeklyFrame = state('antigravity', [freeOnly], 'a-free97', 'saved');
+  agyWeeklyFrame.antigravity.formatReset = (iso) => (iso === future4d ? '4d 0h' : '');
+  const agyWeeklyHtml = html(agyWeeklyFrame);
+  assert.match(agyWeeklyHtml, /7d · 4d 0h/);
+  assert.match(agyWeeklyHtml, /Gemini · 7d Weekly Pool/);
+  assert.doesNotMatch(agyWeeklyHtml, /Gemini · 5h Fast Pool/);
+
+  // 4. Single-window weekly-only Codex account (no 5h cap) renders 1 wheel (7d Weekly), no 5h Fast Pool, and single 7d Weekly card bar
+  const cxWeeklyHero = {
+    ...profile('cx-wk', 'codex'),
+    name: 'Weekly Hero',
+    planOverride: 'FREE',
+    cachedQuota: {
+      plan: 'FREE',
+      gemini: '--',
+      claudeGpt: '--',
+      argon: '--',
+      codex5h: '--',
+      codex7d: '78%',
+      codex7dReset: '4d 12h',
+      codex7dWindowMins: 10080,
+      updatedAt: now
+    }
+  };
+  const cxWeeklyStandby = {
+    ...cxWeeklyHero,
+    id: 'cx-wk-2',
+    name: 'Weekly Standby'
+  };
+  const cxWeeklyHtml = html(state('codex', [cxWeeklyHero, cxWeeklyStandby], 'cx-wk', 'saved'));
+  assert.match(cxWeeklyHtml, /style="--gauge-count:1"/);
+  assert.match(cxWeeklyHtml, /data-card-key="wheel-7d Weekly"/);
+  assert.doesNotMatch(cxWeeklyHtml, /wheel-5h Fast Pool/);
+  assert.doesNotMatch(cxWeeklyHtml, /Codex · 5-Hour Fast Pool/);
+  assert.match(cxWeeklyHtml, /Codex · 7-Day Weekly Pool/);
+  assert.match(cxWeeklyHtml, /mini-label">7d Weekly<\/span>/);
+  assert.doesNotMatch(cxWeeklyHtml, /mini-label">5h Pool<\/span>/);
+
+  // 5. Dual-window PRO at 7d=0% keeps 5h Fast Pool pinned with "7d cap" pill and "7d cap · 21m" dial in BOTH Hero and Standby Drawer
+  const in21m = new Date(now + 21 * 60_000).toISOString();
+  const pro7dCapped = {
+    ...profile('a-7dcap0', 'antigravity'),
+    name: 'Sernine Pro',
+    planOverride: 'PRO',
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '0%',
+      gemini5h: '0%',
+      gemini5hCappedBy7d: true,
+      gemini7d: '0%',
+      gemini7dReset: in21m,
+      claudeGpt: '100%',
+      claude5h: '100%',
+      claude7d: '100%',
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const cappedHeroFrame = state('antigravity', [pro7dCapped, freeOnly], 'a-7dcap0', 'saved');
+  cappedHeroFrame.antigravity.formatReset = (iso) => (iso === in21m ? '21m' : '');
+  const cappedHeroHtml = html(cappedHeroFrame);
+  assert.match(cappedHeroHtml, /7d cap · 21m/, 'Hero dial must stay labeled 7d cap · 21m');
+  assert.match(cappedHeroHtml, /Gemini · 5h Fast Pool[\s\S]*?7d cap<\/span>[\s\S]*?0%/, 'Hero must keep 5h Fast Pool pinned with 7d cap pill');
+  assert.match(cappedHeroHtml, /Gemini · 7d Weekly Pool[\s\S]*?Depleted<\/span>[\s\S]*?21m<\/span>[\s\S]*?0%/);
+
+  // Standby drawer keeps 5h Fast Pool pinned with 7d cap pill when switched away
+  const cappedStandbyFrame = state('antigravity', [freeOnly, pro7dCapped], 'a-free97', 'saved');
+  cappedStandbyFrame.antigravity.formatReset = (iso) => (iso === in21m ? '21m' : '');
+  const cappedStandbyHtml = html(cappedStandbyFrame);
+  assert.match(cappedStandbyHtml, /data-drawer-for="a-7dcap0"[\s\S]*?Gemini · 5h Fast Pool[\s\S]*?7d cap<\/span>[\s\S]*?0%/);
+
+  // 6. Image 2 scenario: Active PRO at 1% weekly + 43% 5h with only Free 97% available renders Best Standby banner
+  const pro1pct = {
+    ...activeCap7d,
+    id: 'a-pro-1',
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '1%',
+      gemini5h: '43%',
+      gemini5hReset: future14h,
+      gemini7d: '1%',
+      gemini7dReset: future14h,
+      claudeGpt: '71%',
+      claude5h: '71%',
+      claude7d: '85%',
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const cliffHtml = html(state('antigravity', [pro1pct, pro7dCapped, freeOnly], 'a-pro-1', 'saved'));
+  assert.match(cliffHtml, /Low Gemini 7d \(1%\) · Best standby: <strong>Charlier Free<\/strong> \(Free · 97%\)/);
+
+  // 7. Background-only drain & external sync banners render "after background task(s)" across Antigravity & Codex
+  const agyBgFrame = state('antigravity', [pro1pct, freeOnly], 'a-pro-1', 'saved');
+  agyBgFrame.antigravity.pendingDrain = {
+    targetProfileId: '__external_sync__',
+    targetProfileName: 'Hortense',
+    isAutoFailover: false,
+    activeTurnCount: 1,
+    hasWaitingPrompt: false,
+    hasDaemonTasks: false,
+    hasBackgroundOnly: true,
+    isExternalSync: true
+  };
+  const agyBgHtml = html(agyBgFrame);
+  assert.match(agyBgHtml, /<strong>Syncing<\/strong> -> Hortense after background task/);
+
+  const cxBgFrame = state('codex', [cxWeeklyHero, cxWeeklyStandby], 'cx-wk', 'saved');
+  cxBgFrame.codex.pendingDrain = {
+    targetProfileId: 'cx-wk-2',
+    targetProfileName: 'Weekly Standby',
+    isAutoFailover: false,
+    activeTurnCount: 2,
+    hasWaitingPrompt: false,
+    hasBackgroundOnly: true
+  };
+  const cxBgHtml = html(cxBgFrame);
+  assert.match(cxBgHtml, /<strong>Switching<\/strong> -> Weekly Standby after 2 background tasks/);
+
+  // 8. Cross-window Antigravity shared-keyring drain banners render honest sibling copy + Cut All Now button
+  const sibOnlyFrame = state('antigravity', [pro1pct, freeOnly], 'a-pro-1', 'saved');
+  sibOnlyFrame.antigravity.pendingDrain = {
+    targetProfileId: 'a-free97',
+    targetProfileName: 'Charlier Free',
+    isAutoFailover: false,
+    activeTurnCount: 1,
+    hasWaitingPrompt: false,
+    hasDaemonTasks: false,
+    hasBackgroundOnly: true,
+    siblingWindowCount: 1,
+    hasLocalWork: false
+  };
+  const sibOnlyHtml = html(sibOnlyFrame);
+  assert.match(sibOnlyHtml, /<strong>Switching<\/strong> -> Charlier Free after subagent\/task in another window/);
+  assert.match(sibOnlyHtml, />Cut All Now<\/button>/);
+  assert.match(
+    sibOnlyHtml,
+    /data-card-key="a-free97"[\s\S]*?btn-switch is-queued-wait is-disabled" data-action="SWITCH_PROFILE"[\s\S]*?aria-disabled="true"[\s\S]*?>Queued<\/button>/,
+    'Cross-window Antigravity drain must lock queued card button to disabled Queued so 2nd click on card never accidentally force-cuts sibling windows'
+  );
+  assert.doesNotMatch(
+    sibOnlyHtml,
+    /data-card-key="a-free97"[\s\S]*?btn-switch is-cut-now/,
+    'Cross-window Antigravity drain must not expose Cut Now directly on the queued profile card'
+  );
+  const cssText = nodeRequire('fs').readFileSync('media/cockpit.css', 'utf8');
+  assert.match(cssText, /\.btn-switch\.is-queued-wait/);
+  assert.match(cssText, /body\.vscode-high-contrast-light \.btn-switch\.is-queued-wait[\s\S]*?#1F5FBF/);
+
+  // Single-window local Antigravity drain keeps the fast ⚡ Cut Now button on the queued card
+  const localOnlyFrame = state('antigravity', [pro1pct, freeOnly], 'a-pro-1', 'saved');
+  localOnlyFrame.antigravity.pendingDrain = {
+    targetProfileId: 'a-free97',
+    targetProfileName: 'Charlier Free',
+    isAutoFailover: false,
+    activeTurnCount: 1,
+    hasWaitingPrompt: false,
+    hasDaemonTasks: false,
+    hasBackgroundOnly: false,
+    siblingWindowCount: 0,
+    hasLocalWork: true
+  };
+  const localOnlyHtml = html(localOnlyFrame);
+  assert.match(
+    localOnlyHtml,
+    /data-card-key="a-free97"[\s\S]*?btn-switch is-cut-now" data-action="CUT_NOW_ANTIGRAVITY"/,
+    'Single-window local Antigravity drain must keep fast Cut Now shortcut on the queued card'
+  );
+
+  const bothWinFrame = state('antigravity', [pro1pct, freeOnly], 'a-pro-1', 'saved');
+  bothWinFrame.antigravity.pendingDrain = {
+    targetProfileId: 'a-free97',
+    targetProfileName: 'Charlier Free',
+    isAutoFailover: false,
+    activeTurnCount: 2,
+    hasWaitingPrompt: false,
+    hasDaemonTasks: false,
+    hasBackgroundOnly: false,
+    siblingWindowCount: 1,
+    hasLocalWork: true
+  };
+  const bothWinHtml = html(bothWinFrame);
+  assert.match(bothWinHtml, /<strong>Switching<\/strong> -> Charlier Free after active work across 2 windows/);
+  assert.match(bothWinHtml, />Cut All Now<\/button>/);
+
+  const multiSibFrame = state('antigravity', [pro1pct, freeOnly], 'a-pro-1', 'saved');
+  multiSibFrame.antigravity.pendingDrain = {
+    targetProfileId: 'a-free97',
+    targetProfileName: 'Charlier Free',
+    isAutoFailover: true,
+    activeTurnCount: 3,
+    hasWaitingPrompt: false,
+    hasDaemonTasks: false,
+    hasBackgroundOnly: false,
+    siblingWindowCount: 2,
+    hasLocalWork: false
+  };
+  const multiSibHtml = html(multiSibFrame);
+  assert.match(multiSibHtml, /<strong>Autopilot queued<\/strong> -> Charlier Free after 2 other windows finish/);
+  assert.match(multiSibHtml, />Cut All Now<\/button>/);
 });

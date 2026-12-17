@@ -1,8 +1,8 @@
 {
   "name": "charlier",
   "displayName": "Charlier: Antigravity & Codex Account Switcher",
-  "description": "Run multiple Antigravity & Codex CLI accounts in parallel and hot-swap IDE sessions in <100ms without restarting the VS Code Extension Host. Live quota cockpit, zero npm deps.",
-  "version": "0.2.4",
+  "description": "Zero-reload Ghost Cuts, Autopilot Relay auto-failover on depletion, and parallel isolated CLI Only terminals for Antigravity & Codex without restarting VS Code. Live quota cockpit, zero npm deps.",
+  "version": "0.4.0",
   "publisher": "Sernine",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -114,6 +114,11 @@
         "category": "Charlier"
       },
       {
+        "command": "charlier.testAutoFailover",
+        "title": "Charlier: Test Autopilot Relay Cut",
+        "category": "Charlier"
+      },
+      {
         "command": "charlier.deleteProfile",
         "title": "Charlier: Delete Profile",
         "category": "Charlier"
@@ -140,12 +145,72 @@
         "charlier.antigravitySurgicalReload": {
           "type": "boolean",
           "default": true,
-          "description": "When switching Antigravity accounts, hot-hydrate the local agy daemon session in place (~30ms via HasAuthToken + reconnect, falling back to a window-scoped daemon respawn) so co-running AI providers (such as Codex) stay live without interruption."
+          "description": "When switching Antigravity accounts, hot-hydrate live agy daemons in place (~15ms via HasAuthToken, falling back to a window-scoped daemon respawn) so co-running AI providers (such as Codex) stay live without interruption."
+        },
+        "charlier.antigravitySwitchMode": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "ghost",
+            "reconnect"
+          ],
+          "default": "smart",
+          "enumDescriptions": [
+            "Version-adaptive: holds the shared keyring cleanly across open windows, keeps ~15ms zero-reload Ghost Cut on agy <= 1.5.25, and on agy >= 1.5.26 (or FREE <-> PAID / VERIFY NEEDED / RE-AUTH / login transitions) fires immediate zero-kill antigravity.reconnect while preserving your active chat or blank New Chat.",
+            "Always skip antigravity.reconnect on healthy-to-healthy swaps (relying on zero-kill HasAuthToken hydration after turn-boundary drain), while still auto-escaping VERIFY NEEDED, RE-AUTH, or signed-out login screens.",
+            "Always call antigravity.reconnect (~600-900ms iframe reload, zero daemon kill) and reopen your active chat after hydration so Antigravity's UI refreshes immediately on every switch."
+          ],
+          "description": "Controls how Charlier updates the Antigravity chat webview after hydrating live agy daemons in place."
+        },
+        "charlier.antigravityMidTurnBehavior": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "continue",
+            "pause"
+          ],
+          "default": "smart",
+          "enumDescriptions": [
+            "Hold active Antigravity chats, /grill-me, /plan, /goal, subagents, and finite scripts cleanly across open windows before cutting; when 0% quota stops a run (or when you click Cut Now / Cut All Now), swap to the target account, wait for MCP servers to report ready, and auto-resume active root runs and subagent parents (pausing cleanly on Paid -> Free downgrades while keeping /grill-me prompts and stopped finite terminal scripts strictly paused).",
+            "Hold active work by default, and auto-resume active root chats, /goal runs, and subagent parents on 0% recovery or Cut Now / Cut All Now across every plan tier (never auto-answering /grill-me prompts or restarting finite terminal scripts).",
+            "Hold active work by default, and never send an automatic resume message after 0% quota stops or Cut Now / Cut All Now."
+          ],
+          "description": "Controls whether Charlier auto-resumes stopped Antigravity chats, /goal runs, and subagent parents after 0% Autopilot Relay recovery or manual Cut Now / Cut All Now."
         },
         "charlier.codexSurgicalReload": {
           "type": "boolean",
           "default": true,
-          "description": "When switching OpenAI Codex accounts, trigger an immediate visual handoff (~50ms), buffered stdio graft, and in-memory thread/goal replay on codex app-server without restarting the Extension Host."
+          "description": "When switching OpenAI Codex accounts, run a zero-remount Smart Ghost Cut (keeping your open chat planted), buffered stdio graft, in-memory thread/goal replay, and clean mid-turn continuation on codex app-server without restarting the Extension Host."
+        },
+        "charlier.codexSwitchMode": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "ghost",
+            "remount"
+          ],
+          "default": "smart",
+          "enumDescriptions": [
+            "Zero-remount ghost cut on healthy same-capability switches (Paid <-> Paid, Free <-> Free, or unknown tier) so Codex stays planted right inside your open chat or Goal (Codex's own composer usage dialer catches up on its 5-30s poll or next sent message while Charlier's Cockpit and Status Bar flip immediately); automatically remounts cleanly on confirmed Paid <-> Free tier jumps, ChatGPT <-> API Key flips, RE-AUTH, or signed-out login screens.",
+            "Always perform a zero-remount ghost cut inside your open chat on healthy same-auth-mode switches (Codex's composer usage dialer catches up on its 5-30s poll or next sent message), while still auto-remounting on ChatGPT <-> API Key flips, RE-AUTH, or signed-out login screens.",
+            "Always run the 3-stage Codex sidebar remount pulse (~50ms, returns to Chats list while keeping threads and Goals live) so every OpenAI webview cache (including Codex's composer usage dialer) clears immediately at 0ms on every switch."
+          ],
+          "description": "Controls whether Charlier keeps your active Codex chat mounted in place or remounts the Codex sidebar when switching accounts."
+        },
+        "charlier.codexMidTurnBehavior": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "continue",
+            "pause"
+          ],
+          "default": "smart",
+          "enumDescriptions": [
+            "Drain active turns to turn/completed before hot-swapping so thought chains never tear; auto-recover regular chats cleanly on hard 0% usageLimitExceeded and on Phase-Smart manual Cut Now while working/reasoning/running tools (pausing on Paid -> Free or if mid-sentence streaming prose to prevent duplicate replies; active Goals always continue).",
+            "Drain active turns to turn/completed by default, and also auto-continue regular chats even if you force Cut Now mid-sentence (active Goals always continue).",
+            "Drain active turns to turn/completed and never auto-restart regular chats on 0% limit or Cut Now (active Goals always continue)."
+          ],
+          "description": "Controls how Charlier handles regular mid-turn Codex chats on hard 0% limit recovery or manual Cut Now interrupts."
         },
         "charlier.showStatusBarQuota": {
           "type": "boolean",
@@ -176,6 +241,13 @@
           "minimum": 0,
           "maximum": 3600,
           "description": "Seconds between automatic background quota refreshes for the active account and CLI-claimed terminals while the editor is focused (minimum 30s when enabled; standby vault refreshes at 5x this cadence, minimum 5m; set to 0 to disable periodic polling while keeping real-time turn push updates)."
+        },
+        "charlier.autoFailoverThreshold": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 15,
+          "description": "Remaining quota percentage floor (1-15%, default 5%) at which an armed Autopilot Relay Rail automatically cuts to the next compatible healthy successor as the active pool burns downward."
         }
       }
     },

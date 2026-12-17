@@ -1,14 +1,44 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
-import { Vault } from './vault';
-import { QuotaService, formatTimeAgo, healExpiredAntigravityMetric } from './quota';
 import {
+  ANTIGRAVITY_CUT_SIGNAL_MAX_MS,
+  FAILOVER_COOLDOWN_MS,
+  FailoverLockPayload,
+  Vault,
+  acquireFailoverLock,
+  clearAntigravityCutSignal,
+  clearCodexDrainLease,
+  clearDrainLease,
+  isFailoverLockOwned,
+  readForeignAntigravityCutSignal,
+  readForeignCodexDrainLease,
+  readForeignDrainLease,
+  readRecentFailoverStamp,
+  recordFailoverStamp,
+  releaseFailoverLock,
+  writeAntigravityCutSignal,
+  writeCodexDrainLease,
+  writeDrainLease
+} from './vault';
+import {
+  AntigravityCascadeInspection,
+  QuotaService,
+  formatTimeAgo,
+  healExpiredAntigravityMetric
+} from './quota';
+import {
+  CodexActiveWorkSummary,
+  CodexHotSwapOptions,
   CodexVault,
   CodexQuotaService,
+  CodexTurnLifecycleEvent,
   healExpiredCodexMetric
 } from './codex';
 import {
   ActiveProviderId,
   CachedQuotaMetric,
+  FailoverRailConfig,
   LiveSessionInfo,
   ProfileMetadata,
   QuotaSummary,
@@ -30,19 +60,45 @@ import {
   syncCodexCliHomeToVault
 } from './cli-isolation';
 import {
+  getActiveGoogleAccountsPath,
+  getActiveOAuthCredsPath
+} from './constants';
+import {
+  AntigravityMidTurnBehavior,
+  AntigravitySwitchMode,
+  CodexMidTurnBehavior,
+  CodexSwitchMode,
+  FAILOVER_DEFAULT_THRESHOLD_PCT,
+  FailoverDepletionTrigger,
+  clampFailoverThreshold,
   codexMetricForDisplay,
+  detectFailoverDepletionTrigger,
   detectProviderFromTerminalCommand,
   formatAntigravityStatusBarSummary,
+  formatPlanBadgeLabel,
   formatUnifiedStatusBarText,
+  isAntigravityAuthGateStatus,
+  isCodexAuthGateStatus,
+  isProfileEligibleForFailoverRail,
+  isStandbyHealthyForFailover,
   isSyntheticCodexQuota,
   needsCodexLiveProbe,
   percentFromFraction,
   percentFromText,
   quotaMatchesIdentity,
+  resolveAntigravityMidTurnAutoContinue,
+  resolveAntigravityPoolWindows,
   resolveAntigravityPrimaryPools,
+  resolveAntigravityReconnectNeeded,
   resolveBestStandbyProfile,
+  resolveCodexForcedCutAutoContinue,
+  resolveCodexMidTurnAutoContinue,
+  resolveCodexRemountNeeded,
+  resolveCodexWindowLayout,
   resolveEffectiveAuthStatus,
+  resolveFailoverPoolSnapshot,
   resolveQuotaTone,
+  sanitizeFailoverRailQueue,
   sortProfilesForDisplay
 } from './quota-values';
 
@@ -111,17 +167,21 @@ export class UIController implements vscode.Disposable {
       provider: ActiveProviderId;
       profileId: string;
       profileName: string;
+      executableBasename?: string;
     }
   >();
-  private launchedCliTerminals = new WeakMap<
+  private launchedCliTerminals = new Map<
     vscode.Terminal,
     {
       provider: ActiveProviderId;
       profileId: string;
       profileName: string;
+      executableBasename?: string;
     }
   >();
   private manualProviderPinUntil = 0;
+  private cockpitStreamPinUntil = 0;
+  private lastOwnedAgyStreamAt = 0;
   private autoSwitchDebounceTimer: NodeJS.Timeout | null = null;
   private lastAntigravityBackgroundRefreshAttempt = 0;
   private lastCodexBackgroundRefreshAttempt = 0;
@@ -148,14 +208,22 @@ export class UIController implements vscode.Disposable {
   private lastFrameAt = 0;
   private scheduledUpdateTimer: NodeJS.Timeout | null = null;
   private loginFollowUpTimer: NodeJS.Timeout | null = null;
+  private liveCutTimer: NodeJS.Timeout | null = null;
+  private liveCutResolve: (() => void) | null = null;
   private disposed = false;
   private scheduledFast = false;
   private pendingFast = true;
   private switchesInFlight = new Set<string>();
+  private antigravitySwitchSeq = 0;
   private awaitingLoginTimer: NodeJS.Timeout | null = null;
   private awaitingLoginUntil = 0;
   private awaitingLoginProvider: ActiveProviderId | null = null;
   private awaitingLoginPrevEmail: string | null = null;
+  private awaitingLoginTriggerNow: (() => void) | null = null;
+  private focusAuthGateFollowUpTimer: NodeJS.Timeout | null = null;
+  private focusAuthGateProbeInFlight = false;
+  private antigravityPanelOnAuthGate = false;
+  private codexPanelOnAuthGate = false;
   private hasCompletedInitialUpdate = false;
   private activeUnsavedAgyEmail: string | null = null;
   private activeUnsavedCodexKey: string | null = null;
@@ -171,6 +239,102 @@ export class UIController implements vscode.Disposable {
   private sidebarVisible = false;
   private lastUserInteractionAt = Date.now();
   private lastBlurAt = 0;
+  private readonly failoverWindowId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  private lastObservedFailoverPools: Partial<
+    Record<ActiveProviderId, { identityKey: string; pools: Record<string, number> }>
+  > = {};
+  private lastAutoFailoverAt: Record<ActiveProviderId, number> = {
+    antigravity: 0,
+    codex: 0
+  };
+  private lastAutoFailoverFromProfileId: Partial<Record<ActiveProviderId, string | null>> = {};
+  private pendingCodexUsageLimitChats = new Set<string>();
+  private pendingCodexUsageLimitGoals = new Set<string>();
+  private pendingCodexUsageLimitAt = 0;
+  private failoverInFlight = new Set<ActiveProviderId>();
+  private unsubCodexTurnLifecycle: (() => void) | null = null;
+  private unsubCodexExternalSync: (() => void) | null = null;
+  private pendingCodexDrain: {
+    targetProfileId: string;
+    targetProfileName: string;
+    fromProfileId?: string | null;
+    isAutoFailover: boolean;
+    autoFailoverReason?: string;
+    isTestCut?: boolean;
+    origin: 'cockpit' | 'external' | 'autopilot';
+    queuedAt: number;
+    drainedThreadIds: Set<string>;
+    usageLimitThreadIds: Set<string>;
+    usageLimitGoalIds: Set<string>;
+    boundaryTimer: NodeJS.Timeout | null;
+    reconcileTimer: NodeJS.Timeout | null;
+    reconcileInFlight: boolean;
+    skipCliClaimPrompt?: boolean;
+  } | null = null;
+  private pendingAntigravityDrain: {
+    targetProfileId: string;
+    targetProfileName: string;
+    fromProfileId?: string | null;
+    isAutoFailover: boolean;
+    autoFailoverReason?: string;
+    triggeredPoolKey?: string | null;
+    isTestCut?: boolean;
+    origin: 'cockpit' | 'external' | 'autopilot';
+    queuedAt: number;
+    activeCount: number;
+    hasWaitingPrompt: boolean;
+    hasDaemonTasks: boolean;
+    hasBackgroundOnly: boolean;
+    siblingWindowCount: number;
+    hasLocalWork: boolean;
+    trackedRunningCascades: Map<
+      string,
+      { httpPort: number; pid?: number; csrfToken: string }
+    >;
+    trackedSubagentParents: Map<
+      string,
+      { httpPort: number; pid?: number; csrfToken: string }
+    >;
+    pollTimer: NodeJS.Timeout | null;
+    pollInFlight: boolean;
+    skipCliClaimPrompt?: boolean;
+  } | null = null;
+  private pendingAntigravityExternalSync: {
+    targetEmail: string;
+    targetProfileId: string | null;
+    targetProfileName: string;
+    fromEmail: string | null;
+    targetPlan: string | null;
+    targetAuthStatus: string | null;
+    localDaemon: { httpPort: number; pid?: number; csrfToken: string };
+    queuedAt: number;
+    activeCount: number;
+    hasWaitingPrompt: boolean;
+    hasDaemonTasks: boolean;
+    hasBackgroundOnly: boolean;
+    finiteBgTaskCount: number;
+    trackedRunningCascades: Map<
+      string,
+      { httpPort: number; pid?: number; csrfToken: string }
+    >;
+    trackedSubagentParents: Map<
+      string,
+      { httpPort: number; pid?: number; csrfToken: string }
+    >;
+    trackedSubagentIds: Set<string>;
+    lastFocusAt: number;
+    lastIdentityPeekAt: number;
+    hijackConfirmUntil: number | null;
+    pollTimer: NodeJS.Timeout | null;
+    pollInFlight: boolean;
+  } | null = null;
+  private lastHydratedAntigravityEmail: string | null = null;
+  private externalAgySyncSeq = 0;
+  private lastConsumedAgyCutSignalId: string | null = null;
+  private flushingAntigravityExternalSyncEmail: string | null = null;
+  private flushingAntigravityExternalSyncToken = 0;
+  private cutSignalCleanupTimers = new Set<NodeJS.Timeout>();
+  private linuxSecretToolWarned = false;
 
   constructor(
     vault: Vault,
@@ -205,10 +369,26 @@ export class UIController implements vscode.Disposable {
         ? savedProvider
         : detectDefaultProvider();
 
+    const savedAgyProfiles = this.vault.listProfiles?.() || [];
+    const activeSavedAgy = savedState.activeProfileId
+      ? savedAgyProfiles.find((p) => p.id === savedState.activeProfileId)
+      : undefined;
+    if (activeSavedAgy?.email && activeSavedAgy.email !== 'Unknown') {
+      this.lastHydratedAntigravityEmail = activeSavedAgy.email.trim().toLowerCase();
+    } else if (typeof this.vault.getLiveSessionInfoAsync === 'function') {
+      // Non-blocking cross-OS prime (Windows wincred, macOS Keychain, Linux secret-tool /
+      // headless fileTokenStorage) so a cold-boot OAuth refresh never looks like an account switch.
+      void this.vault
+        .getLiveSessionInfoAsync()
+        .then((live) => {
+          if (!this.disposed && !this.lastHydratedAntigravityEmail && live?.email) {
+            this.lastHydratedAntigravityEmail = live.email.trim().toLowerCase();
+          }
+        })
+        .catch(() => {});
+    }
     const savedAgyEmails = new Set(
-      (this.vault.listProfiles?.() || []).map((p) =>
-        (p.email || '').trim().toLowerCase()
-      )
+      savedAgyProfiles.map((p) => (p.email || '').trim().toLowerCase())
     );
     const savedCodexProfiles = this.codexVault.listProfiles?.() || [];
     if (Array.isArray(savedState.promptedUnsavedEmails)) {
@@ -245,6 +425,30 @@ export class UIController implements vscode.Disposable {
     this.statusBarItem.command = 'charlier.switchProfile';
     this.statusBarItem.show();
     this.windowFocused = (vscode.window as any).state?.focused !== false;
+    if (typeof (this.codexQuotaService as any).onTurnLifecycleEvent === 'function') {
+      this.unsubCodexTurnLifecycle = (this.codexQuotaService as any).onTurnLifecycleEvent(
+        (ev: CodexTurnLifecycleEvent) => this.handleCodexTurnLifecycleEvent(ev)
+      );
+    }
+    if (typeof (this.codexQuotaService as any).onExternalAuthSyncStateChange === 'function') {
+      this.unsubCodexExternalSync = (this.codexQuotaService as any).onExternalAuthSyncStateChange(
+        () => {
+          if (this.disposed) return;
+          if (this.codexQuotaService.getPendingExternalAuthSync?.()) {
+            if (this.lastFrame) {
+              this.renderFrame(this.lastFrame);
+            } else {
+              this.scheduleUpdate(20, true);
+            }
+          } else {
+            // External sync finished (or cleared): run a single fresh paint straight onto
+            // the synced account without flashing stale Account A minus the banner first.
+            this.scheduleUpdate(0, true);
+            this.scheduleUpdate(60, false);
+          }
+        }
+      );
+    }
   }
 
   private clearCodexUnsavedDismissal(
@@ -332,47 +536,60 @@ export class UIController implements vscode.Disposable {
     this.awaitingLoginUntil = 0;
     this.awaitingLoginProvider = null;
     this.awaitingLoginPrevEmail = null;
+    this.awaitingLoginTriggerNow = null;
   }
 
   private startAwaitingLoginWatch(
     provider: ActiveProviderId,
     previousEmail?: string | null,
-    durationMs = 300000
+    durationMs = 300000,
+    options?: { verifyOnly?: boolean }
   ): void {
     this.stopAwaitingLoginWatch();
     if (this.disposed) return;
+    const verifyOnly = Boolean(options?.verifyOnly);
     this.awaitingLoginProvider = provider;
     this.awaitingLoginPrevEmail = previousEmail
       ? previousEmail.trim().toLowerCase()
       : null;
     const startedAt = Date.now();
+    let burstUntil = startedAt + (verifyOnly ? 8000 : 15000);
     this.awaitingLoginUntil = startedAt + durationMs;
     let notifiedInitialUnverified = false;
     let tickInFlight = false;
+    let rerunRequested = false;
 
     const scheduleNext = (delayMs: number): void => {
       if (this.disposed || Date.now() >= this.awaitingLoginUntil) {
         this.stopAwaitingLoginWatch();
         return;
       }
+      if (this.awaitingLoginTimer) {
+        clearTimeout(this.awaitingLoginTimer);
+        this.awaitingLoginTimer = null;
+      }
       this.awaitingLoginTimer = setTimeout(() => {
-        void runTick();
+        void runTick(false);
       }, delayMs);
       (this.awaitingLoginTimer as any)?.unref?.();
     };
 
-    const runTick = async (): Promise<void> => {
+    const runTick = async (urgentProbe: boolean): Promise<void> => {
       this.awaitingLoginTimer = null;
       if (this.disposed || Date.now() >= this.awaitingLoginUntil) {
         this.stopAwaitingLoginWatch();
         return;
       }
       if (tickInFlight || this.switchesInFlight.size > 0) {
-        scheduleNext(Date.now() - startedAt < 15000 ? 300 : 1000);
+        if (urgentProbe) {
+          rerunRequested = true;
+        }
+        scheduleNext(Date.now() < burstUntil ? 250 : 900);
         return;
       }
 
       tickInFlight = true;
+      rerunRequested = false;
       let detected = false;
       try {
         if (provider === 'codex') {
@@ -382,12 +599,76 @@ export class UIController implements vscode.Disposable {
           const email = (live?.email || live?.accountId || '').trim().toLowerCase();
           if (email) {
             detected = true;
+            this.codexPanelOnAuthGate = false;
             this.stopAwaitingLoginWatch();
             this.clearCodexUnsavedDismissal(live?.accountId, live?.email);
             this.codexQuotaService.invalidateCache?.();
             await this.update(true);
             void this.checkForNewUnsavedAccount('codex');
             return;
+          }
+        } else if (verifyOnly) {
+          this.vault.invalidateLiveSessionCache?.();
+          let summary = await this.quotaService.getQuotaSummary?.(true).catch(() => null);
+          if (this.disposed) return;
+          if (
+            summary &&
+            Array.isArray(summary.groups) &&
+            summary.groups.length > 0 &&
+            summary.authStatus !== 'unverified'
+          ) {
+            detected = true;
+            this.antigravityPanelOnAuthGate = false;
+            this.stopAwaitingLoginWatch();
+            await this.update(true);
+            return;
+          }
+          // On window focus return (e.g. returning from Google verification in browser),
+          // probe Cloud Code directly in case the local `agy` daemon hasn't invalidated its
+          // cached VALIDATION_REQUIRED state yet.
+          if (
+            urgentProbe &&
+            typeof (this.quotaService as any).probeActiveAccountHealth === 'function'
+          ) {
+            const live = await this.vault.getLiveSessionInfoAsync?.().catch(() => null);
+            const activeId = this.vault.getState?.()?.activeProfileId || null;
+            const profilesBefore = this.vault.listProfiles?.() || [];
+            const activeProf =
+              (live?.email
+                ? profilesBefore.find(
+                    (p) => p.email.toLowerCase() === live.email!.toLowerCase()
+                  )
+                : null) ||
+              (activeId ? profilesBefore.find((p) => p.id === activeId) : null) ||
+              null;
+            const wasUnverifiedBefore = activeProf?.authStatus === 'unverified';
+            const probeStatus = await (this.quotaService as any)
+              .probeActiveAccountHealth(this.vault, live?.email || null, activeProf?.id || activeId)
+              .catch(() => null);
+            if (this.disposed) return;
+            if (probeStatus === 'ok') {
+              this.quotaService.invalidate?.();
+              if (
+                activeProf &&
+                typeof (this.quotaService as any).refreshInactiveProfile === 'function'
+              ) {
+                await (this.quotaService as any)
+                  .refreshInactiveProfile(activeProf, this.vault, true)
+                  .catch(() => null);
+              }
+              summary = await this.quotaService.getQuotaSummary?.(true).catch(() => null);
+              if (this.disposed) return;
+              detected = true;
+              this.antigravityPanelOnAuthGate = false;
+              this.stopAwaitingLoginWatch();
+              await this.update(true);
+              if (wasUnverifiedBefore && activeProf) {
+                vscode.window.showInformationMessage(
+                  `Verified & synced Antigravity profile "${activeProf.name}" (${activeProf.email}). Live quota unlocked.`
+                );
+              }
+              return;
+            }
           }
         } else {
           this.vault.invalidateLiveSessionCache?.();
@@ -409,6 +690,7 @@ export class UIController implements vscode.Disposable {
 
           if (email && (!sameAsLoggedOut || hasDiskEvidence || peek?.authStatus === 'unverified')) {
             if (peek?.authStatus === 'unverified') {
+              this.antigravityPanelOnAuthGate = true;
               if (!notifiedInitialUnverified) {
                 notifiedInitialUnverified = true;
                 this.promptedEmails.delete(email);
@@ -422,6 +704,7 @@ export class UIController implements vscode.Disposable {
               (peek && (!sameAsLoggedOut || !hasPeek))
             ) {
               detected = true;
+              this.antigravityPanelOnAuthGate = false;
               this.stopAwaitingLoginWatch();
               this.promptedEmails.delete(email);
               this.sessionDismissedPromptKeys.delete(`antigravity:${email}`);
@@ -442,12 +725,196 @@ export class UIController implements vscode.Disposable {
       } finally {
         tickInFlight = false;
         if (!detected && this.awaitingLoginUntil > Date.now() && !this.disposed) {
-          scheduleNext(Date.now() - startedAt < 15000 ? 300 : 1000);
+          if (rerunRequested) {
+            rerunRequested = false;
+            scheduleNext(60);
+          } else {
+            const inBurst = Date.now() < burstUntil;
+            scheduleNext(
+              verifyOnly ? (inBurst ? 350 : 1000) : inBurst ? 250 : 900
+            );
+          }
         }
       }
     };
 
-    scheduleNext(150);
+    this.awaitingLoginTriggerNow = () => {
+      if (this.disposed || Date.now() >= this.awaitingLoginUntil) return;
+      burstUntil = Date.now() + (verifyOnly ? 8000 : 15000);
+      if (this.awaitingLoginTimer) {
+        clearTimeout(this.awaitingLoginTimer);
+        this.awaitingLoginTimer = null;
+      }
+      if (tickInFlight) {
+        rerunRequested = true;
+        return;
+      }
+      void runTick(true);
+    };
+
+    scheduleNext(verifyOnly ? 450 : 150);
+  }
+
+  private getActiveAuthGateStatus(): { antigravity: boolean; codex: boolean } {
+    const agyProfiles = this.vault.listProfiles?.() || [];
+    const agyActiveId = this.lastFrame?.agy.activeProfile?.id || null;
+    const agyActive = agyActiveId
+      ? agyProfiles.find((p) => p.id === agyActiveId) || this.lastFrame?.agy.activeProfile || null
+      : null;
+    const agyStatus = resolveEffectiveAuthStatus(
+      agyActive?.authStatus,
+      this.lastFrame?.agy.live.authStatus
+    );
+    const agyGated = Boolean(
+      this.antigravityPanelOnAuthGate || isAntigravityAuthGateStatus(agyStatus)
+    );
+
+    const codexProfiles = this.codexVault.listProfiles?.() || [];
+    const codexActiveId = this.lastFrame?.codex.activeProfile?.id || null;
+    const codexActive = codexActiveId
+      ? codexProfiles.find((p) => p.id === codexActiveId) || this.lastFrame?.codex.activeProfile || null
+      : null;
+    const codexStatus = resolveEffectiveAuthStatus(
+      codexActive?.authStatus,
+      this.lastFrame?.codex.live.authStatus
+    );
+    const codexGated = Boolean(
+      this.codexPanelOnAuthGate ||
+        codexStatus === 'revoked' ||
+        codexStatus === 'expired'
+    );
+
+    return { antigravity: agyGated, codex: codexGated };
+  }
+
+  private async probeFocusedAuthRecoveryNow(allowFollowUp = true): Promise<void> {
+    if (
+      this.disposed ||
+      this.switchesInFlight.size > 0 ||
+      this.focusAuthGateProbeInFlight
+    ) {
+      return;
+    }
+    const gated = this.getActiveAuthGateStatus();
+    if (!gated.antigravity && !gated.codex) {
+      return;
+    }
+
+    this.focusAuthGateProbeInFlight = true;
+    try {
+      const tasks: Array<Promise<unknown>> = [];
+      let recoveredAny = false;
+
+      if (gated.antigravity) {
+        tasks.push(
+          (async () => {
+            this.vault.invalidateLiveSessionCache?.();
+            let summary = await this.quotaService.getQuotaSummary?.(true).catch(() => null);
+            if (this.disposed) return;
+            if (
+              summary &&
+              Array.isArray(summary.groups) &&
+              summary.groups.length > 0 &&
+              !isAntigravityAuthGateStatus(summary.authStatus)
+            ) {
+              recoveredAny = true;
+              this.antigravityPanelOnAuthGate = false;
+              await this.detectAndSyncReauthenticatedSession('antigravity').catch(() => false);
+              return;
+            }
+            if (typeof (this.quotaService as any).probeActiveAccountHealth === 'function') {
+              const live = await this.vault.getLiveSessionInfoAsync?.().catch(() => null);
+              const activeId = this.vault.getState?.()?.activeProfileId || null;
+              const profilesBefore = this.vault.listProfiles?.() || [];
+              const activeProf =
+                (live?.email
+                  ? profilesBefore.find(
+                      (p) => p.email.toLowerCase() === live.email!.toLowerCase()
+                    )
+                  : null) ||
+                (activeId ? profilesBefore.find((p) => p.id === activeId) : null) ||
+                null;
+              const wasUnverifiedBefore = activeProf?.authStatus === 'unverified';
+              const status = await (this.quotaService as any)
+                .probeActiveAccountHealth(this.vault, live?.email || null, activeProf?.id || activeId)
+                .catch(() => null);
+              if (this.disposed) return;
+              if (status === 'ok') {
+                this.quotaService.invalidate?.();
+                if (
+                  activeProf &&
+                  typeof (this.quotaService as any).refreshInactiveProfile === 'function'
+                ) {
+                  await (this.quotaService as any)
+                    .refreshInactiveProfile(activeProf, this.vault, true)
+                    .catch(() => null);
+                }
+                await this.quotaService.getQuotaSummary?.(true).catch(() => null);
+                recoveredAny = true;
+                this.antigravityPanelOnAuthGate = false;
+                if (wasUnverifiedBefore && activeProf) {
+                  vscode.window.showInformationMessage(
+                    `Verified & synced Antigravity profile "${activeProf.name}" (${activeProf.email}). Live quota unlocked.`
+                  );
+                }
+                return;
+              }
+            }
+            if (await this.detectAndSyncReauthenticatedSession('antigravity').catch(() => false)) {
+              recoveredAny = true;
+            }
+          })()
+        );
+      }
+
+      if (gated.codex) {
+        tasks.push(
+          (async () => {
+            this.codexVault.invalidateLiveSessionCache?.();
+            if (await this.detectAndSyncReauthenticatedSession('codex').catch(() => false)) {
+              recoveredAny = true;
+              return;
+            }
+            const live = this.codexVault.getLiveSessionInfo?.(true);
+            if (live && live.authMode !== 'apikey' && (live.email || live.accountId || live.hasOAuthCreds)) {
+              const res = await this.codexQuotaService
+                .getActiveQuotaSummary?.(this.codexVault, true)
+                .catch(() => null);
+              if (res?.metric) {
+                recoveredAny = true;
+                this.codexPanelOnAuthGate = false;
+              }
+            }
+          })()
+        );
+      }
+
+      await Promise.allSettled(tasks);
+      if (this.disposed) return;
+      if (recoveredAny) {
+        if (this.focusAuthGateFollowUpTimer) {
+          clearTimeout(this.focusAuthGateFollowUpTimer);
+          this.focusAuthGateFollowUpTimer = null;
+        }
+        await this.update(true);
+        return;
+      }
+
+      if (allowFollowUp && this.windowFocused && !this.disposed) {
+        if (this.focusAuthGateFollowUpTimer) {
+          clearTimeout(this.focusAuthGateFollowUpTimer);
+        }
+        this.focusAuthGateFollowUpTimer = setTimeout(() => {
+          this.focusAuthGateFollowUpTimer = null;
+          if (!this.disposed && this.windowFocused) {
+            void this.probeFocusedAuthRecoveryNow(false);
+          }
+        }, 450);
+        (this.focusAuthGateFollowUpTimer as any)?.unref?.();
+      }
+    } finally {
+      this.focusAuthGateProbeInFlight = false;
+    }
   }
 
   private syncIsolatedCliHomeToVault(
@@ -525,17 +992,50 @@ export class UIController implements vscode.Disposable {
   ): void {
     const launched = this.launchedCliTerminals.get(terminal);
     if (!launched) return;
-    if (detectProviderFromTerminalCommand(commandLine) !== launched.provider) {
+    const extraBins = launched.executableBasename
+      ? { [launched.provider]: launched.executableBasename }
+      : undefined;
+    if (detectProviderFromTerminalCommand(commandLine, 0, extraBins) !== launched.provider) {
+      return;
+    }
+    const stillExists =
+      launched.provider === 'codex'
+        ? this.codexVault.listProfiles().some((p) => p.id === launched.profileId)
+        : Boolean(this.vault.getProfile(launched.profileId));
+    if (!stillExists) {
+      this.launchedCliTerminals.delete(terminal);
       return;
     }
     const key = this.claimedTerminalKey(launched.provider, launched.profileId);
     const existing = this.claimedTerminals.get(key);
+    if (existing && existing.terminal !== terminal) {
+      const openTerminals = (vscode.window as any).terminals as
+        | ReadonlyArray<vscode.Terminal>
+        | undefined;
+      if (!Array.isArray(openTerminals) || openTerminals.includes(existing.terminal)) {
+        // Another live terminal currently owns this profile claim; do not clobber it.
+        return;
+      }
+    }
+    if (!existing) {
+      // Refresh the isolated CLI home from the vault before re-claiming so tokens rotated
+      // in the IDE while this shell was idle do not replay a stale single-use RTR token.
+      try {
+        const inputs = this.getCliResolutionInputs();
+        if (launched.provider === 'codex') {
+          prepareCodexCliHome(launched.profileId, inputs);
+        } else {
+          prepareAntigravityCliHome(launched.profileId, inputs);
+        }
+      } catch {}
+    }
     if (!existing || existing.terminal !== terminal) {
       this.claimedTerminals.set(key, {
         terminal,
         provider: launched.provider,
         profileId: launched.profileId,
-        profileName: launched.profileName
+        profileName: launched.profileName,
+        executableBasename: launched.executableBasename
       });
       this.scheduleUpdate(60, true);
     }
@@ -549,7 +1049,10 @@ export class UIController implements vscode.Disposable {
     const released: Array<{ provider: ActiveProviderId; profileId: string }> = [];
     for (const [key, entry] of Array.from(this.claimedTerminals.entries())) {
       if (entry.terminal !== terminal) continue;
-      if (detectProviderFromTerminalCommand(commandLine) === entry.provider) {
+      const extraBins = entry.executableBasename
+        ? { [entry.provider]: entry.executableBasename }
+        : undefined;
+      if (detectProviderFromTerminalCommand(commandLine, 0, extraBins) === entry.provider) {
         this.syncIsolatedCliHomeToVault(entry.provider, entry.profileId);
         released.push({ provider: entry.provider, profileId: entry.profileId });
         this.claimedTerminals.delete(key);
@@ -628,6 +1131,15 @@ export class UIController implements vscode.Disposable {
     this.lastUserInteractionAt = Date.now();
   }
 
+  public isAntigravityRelayBackgroundMonitorActive(): boolean {
+    if (this.disposed) return false;
+    return (
+      this.isFailoverRailArmed('antigravity') ||
+      Boolean(this.pendingAntigravityDrain) ||
+      Boolean(this.pendingAntigravityExternalSync)
+    );
+  }
+
   public startAutoRefreshLoop(): void {
     this.stopAutoRefreshLoop();
     if (this.disposed) return;
@@ -639,7 +1151,10 @@ export class UIController implements vscode.Disposable {
         this.stopAutoRefreshLoop();
         return;
       }
-      if (!this.isActiveForAutoRefresh()) {
+      if (
+        !this.isActiveForAutoRefresh() &&
+        !this.isAntigravityRelayBackgroundMonitorActive()
+      ) {
         return;
       }
       void this.runAutoRefreshTick();
@@ -680,11 +1195,28 @@ export class UIController implements vscode.Disposable {
     this.windowFocused = focused;
     if (focused) {
       this.noteUserActivity();
+      if (this.pendingAntigravityExternalSync) {
+        // When a sibling window already wrote a new account to the shared OS keyring and this
+        // window regains focus, `agy`'s own webview `focus` listener (`oCb -> hasAuthToken`) can
+        // immediately cancel active turns/subagents and reload to `/`. Trigger a fast probe so
+        // Charlier detects an external hijack and restores + resumes the interrupted chat cleanly.
+        this.pendingAntigravityExternalSync.lastFocusAt = Date.now();
+        this.scheduleAntigravityExternalSyncPoll(450);
+      }
       if (!this.autoRefreshTimer && this.getAutoRefreshIntervalMs() > 0) {
         this.startAutoRefreshLoop();
       }
-      if (this.hasCompletedInitialUpdate) {
-        void this.runAutoRefreshTick({ forceActive: true, maxActiveAgeMs: 20_000 });
+      if (this.isAwaitingNewLogin() && this.awaitingLoginTriggerNow) {
+        // Returning from Google verification or browser OAuth: wake awaitingLoginWatch at 0ms
+        // instead of sleeping through a 1-2s poll timer so Charlier updates ahead of the IDE.
+        this.awaitingLoginTriggerNow();
+      } else if (this.hasCompletedInitialUpdate) {
+        const gated = this.getActiveAuthGateStatus();
+        if (gated.antigravity || gated.codex) {
+          void this.probeFocusedAuthRecoveryNow(true);
+        } else {
+          void this.runAutoRefreshTick({ forceActive: true, maxActiveAgeMs: 20_000 });
+        }
       }
     } else {
       this.lastBlurAt = Date.now();
@@ -693,14 +1225,27 @@ export class UIController implements vscode.Disposable {
 
   public handleProviderActivity(
     provider: ActiveProviderId,
-    event: 'stream' | 'turn/completed' | 'rateLimits/updated' = 'stream'
+    event: 'stream' | 'turn/completed' | 'rateLimits/updated' = 'stream',
+    options?: { unfocusedRelay?: boolean; unfocusedOwned?: boolean }
   ): void {
     if (this.disposed) return;
-    this.noteUserActivity();
+    if (!options?.unfocusedRelay && !options?.unfocusedOwned) {
+      this.noteUserActivity();
+      if (provider === 'antigravity' && event === 'stream') {
+        this.lastOwnedAgyStreamAt = Date.now();
+      }
+    }
 
     if (provider === 'codex' && event === 'rateLimits/updated') {
+      if (this.codexQuotaService.getPendingExternalAuthSync?.()) {
+        return;
+      }
       this.lastActivityRefreshAt.codex = Date.now();
       this.scheduleUpdate(40, true);
+      const liveMetric = this.codexQuotaService.getCachedMetric?.() || null;
+      if (liveMetric) {
+        void this.evaluateAutoFailover('codex', { liveMetrics: liveMetric }).catch(() => {});
+      }
       return;
     }
 
@@ -716,6 +1261,9 @@ export class UIController implements vscode.Disposable {
         }
         const now = Date.now();
         if (provider === 'codex') {
+          if (this.codexQuotaService.getPendingExternalAuthSync?.()) {
+            return;
+          }
           const lastCodexFetch =
             typeof (this.codexQuotaService as any).getLastFetchTime === 'function'
               ? (this.codexQuotaService as any).getLastFetchTime()
@@ -740,10 +1288,18 @@ export class UIController implements vscode.Disposable {
             ?.then((res) => {
               if (!this.disposed && res?.metric) {
                 this.scheduleUpdate(50, true);
+                void this.evaluateAutoFailover('codex', { liveMetrics: res.metric }).catch(() => {});
               }
             })
             .catch(() => {});
         } else {
+          if (this.pendingAntigravityExternalSync) {
+            void this.pollAntigravityExternalSyncOnce().catch(() => {});
+            return;
+          }
+          if (this.pendingAntigravityDrain) {
+            void this.pollAntigravityDrainOnce().catch(() => {});
+          }
           const elapsed = now - this.lastActivityRefreshAt.antigravity;
           if (elapsed < 8_000) {
             // Trailing reschedule so a write at turn-start never drops the post-turn 5h burn sync.
@@ -756,6 +1312,7 @@ export class UIController implements vscode.Disposable {
             ?.then((summary) => {
               if (!this.disposed && summary) {
                 this.scheduleUpdate(50, true);
+                void this.evaluateAutoFailover('antigravity', { liveSummary: summary }).catch(() => {});
               }
             })
             .catch(() => {});
@@ -767,6 +1324,74 @@ export class UIController implements vscode.Disposable {
 
     const delayMs = provider === 'codex' ? 1200 : 2500;
     scheduleActivityProbe(delayMs);
+  }
+
+  private syncFresherDiskMetadataIntoCaches(): boolean {
+    if (this.disposed || !this.lastFrame) return false;
+    const summarizeProfile = (p: ProfileMetadata): string => {
+      const cq = p.cachedQuota;
+      return [
+        p.id,
+        p.name,
+        p.planOverride || '',
+        p.authStatus || '',
+        p.authErrorCode || '',
+        cq?.plan || '',
+        cq?.updatedAt || 0,
+        cq?.gemini || '',
+        cq?.gemini5h || '',
+        cq?.gemini7d || '',
+        cq?.claudeGpt || '',
+        cq?.claude5h || '',
+        cq?.claude7d || '',
+        cq?.codex5h || '',
+        cq?.codex7d || '',
+        cq?.codexResetCredits ?? '',
+        cq?.codexCreditsBalance || ''
+      ].join('|');
+    };
+    const buildListSig = (list: ProfileMetadata[]): string =>
+      list.map(summarizeProfile).sort().join('\n');
+
+    const diskAgyProfiles = this.vault.listProfiles();
+    const diskCodexProfiles = this.codexVault.listProfiles();
+
+    const agyActiveId = this.lastFrame.agy.activeProfile?.id || null;
+    if (agyActiveId) {
+      const diskActiveAgy = diskAgyProfiles.find((p) => p.id === agyActiveId);
+      const diskAgyUpdatedAt = diskActiveAgy?.cachedQuota?.updatedAt || 0;
+      if (diskAgyUpdatedAt > 0) {
+        (this.quotaService as any).invalidateSummaryIfOlderThan?.(diskAgyUpdatedAt);
+      }
+    }
+
+    const codexActiveId = this.lastFrame.codex.activeProfile?.id || null;
+    if (codexActiveId) {
+      const diskActiveCodex = diskCodexProfiles.find((p) => p.id === codexActiveId);
+      if (diskActiveCodex?.cachedQuota?.updatedAt) {
+        (this.codexQuotaService as any).adoptFresherDiskMetric?.(
+          diskActiveCodex.cachedQuota,
+          {
+            email: diskActiveCodex.email,
+            accountId: diskActiveCodex.accountId
+          }
+        );
+      }
+    }
+
+    const agyChanged = buildListSig(diskAgyProfiles) !== buildListSig(this.lastFrame.agy.profiles);
+    const codexChanged =
+      buildListSig(diskCodexProfiles) !== buildListSig(this.lastFrame.codex.profiles);
+    return agyChanged || codexChanged;
+  }
+
+  public handleExternalMetadataSync(): void {
+    if (this.disposed || this.switchesInFlight.size > 0 || this.isAwaitingNewLogin()) {
+      return;
+    }
+    if (this.syncFresherDiskMetadataIntoCaches()) {
+      this.scheduleUpdate(40, true);
+    }
   }
 
   public async runAutoRefreshTick(options?: {
@@ -784,7 +1409,13 @@ export class UIController implements vscode.Disposable {
     }
     const forceActive = Boolean(options?.forceActive);
     const forceStandby = Boolean(options?.forceStandby);
-    if (!forceActive && !forceStandby && !this.isActiveForAutoRefresh()) {
+    const isFocusedOrRecent = this.isActiveForAutoRefresh();
+    const armedUnfocusedAgyOnly =
+      !forceActive &&
+      !forceStandby &&
+      !isFocusedOrRecent &&
+      this.isAntigravityRelayBackgroundMonitorActive();
+    if (!forceActive && !forceStandby && !isFocusedOrRecent && !armedUnfocusedAgyOnly) {
       return;
     }
 
@@ -797,17 +1428,38 @@ export class UIController implements vscode.Disposable {
       const standbyIntervalMs = Math.max(300_000, effectiveIntervalMs * 5);
 
       const tasks: Array<Promise<unknown>> = [];
-      let shouldRepaint = false;
+      let shouldRepaint = forceActive ? this.syncFresherDiskMetadataIntoCaches() : false;
 
-      // Tier 1: Active Hero telemetry for selected provider (plus instant local loopback daemon)
-      if (this.selectedProvider === 'antigravity') {
+      // Tier 1: Active Hero telemetry for selected provider (plus any non-selected provider
+      // whose Autopilot Relay Rail is actively armed so background tasks never miss a cut)
+      const agyRailArmed = this.isFailoverRailArmed('antigravity');
+      const codexRailArmed = this.isFailoverRailArmed('codex');
+      if (this.selectedProvider === 'antigravity' || agyRailArmed || armedUnfocusedAgyOnly) {
         const cachedAgy = this.quotaService.getCachedSummary?.();
         const agyAge = cachedAgy?.fetchedAt ? now - cachedAgy.fetchedAt : Infinity;
         if (agyAge >= maxActiveAgeMs && typeof this.quotaService.getQuotaSummary === 'function') {
           shouldRepaint = true;
-          tasks.push(this.quotaService.getQuotaSummary(true).catch(() => null));
+          tasks.push(
+            this.quotaService
+              .getQuotaSummary(true)
+              .then((summary) => {
+                if (!this.disposed && summary) {
+                  void this.evaluateAutoFailover('antigravity', { liveSummary: summary }).catch(() => {});
+                }
+                return summary;
+              })
+              .catch(() => null)
+          );
         }
-      } else {
+      }
+      if (armedUnfocusedAgyOnly) {
+        await Promise.allSettled(tasks);
+        if (shouldRepaint && !this.disposed) {
+          this.scheduleUpdate(60, true);
+        }
+        return;
+      }
+      if (this.selectedProvider === 'codex' || codexRailArmed) {
         const codexLive = this.codexVault.getLiveSessionInfo?.();
         const hasCodexSession = Boolean(
           codexLive &&
@@ -826,7 +1478,15 @@ export class UIController implements vscode.Disposable {
         ) {
           shouldRepaint = true;
           tasks.push(
-            this.codexQuotaService.getActiveQuotaSummary(this.codexVault, true).catch(() => null)
+            this.codexQuotaService
+              .getActiveQuotaSummary(this.codexVault, true)
+              .then((res) => {
+                if (!this.disposed && res?.metric) {
+                  void this.evaluateAutoFailover('codex', { liveMetrics: res.metric }).catch(() => {});
+                }
+                return res;
+              })
+              .catch(() => null)
           );
         }
       }
@@ -884,7 +1544,7 @@ export class UIController implements vscode.Disposable {
         }
         const codexProfiles = this.codexVault.listProfiles();
         if (
-          codexProfiles.some((p) => p.authMode !== 'apikey') &&
+          codexProfiles.length > 0 &&
           typeof this.codexQuotaService.refreshAllProfiles === 'function'
         ) {
           this.lastCodexBackgroundRefreshAttempt = now;
@@ -934,6 +1594,16 @@ export class UIController implements vscode.Disposable {
     void this.checkForNewUnsavedAccount(provider);
   }
 
+  private pinDeckForCockpitInteraction(hardMs = 0, streamMs = 12_000): void {
+    const now = Date.now();
+    if (hardMs > 0) {
+      this.manualProviderPinUntil = Math.max(this.manualProviderPinUntil, now + hardMs);
+    }
+    if (streamMs > 0) {
+      this.cockpitStreamPinUntil = Math.max(this.cockpitStreamPinUntil, now + streamMs);
+    }
+  }
+
   public getSidebarCallbacks(): CockpitCallbacks {
     return {
       onSelectProvider: async (provider: ActiveProviderId) => {
@@ -944,12 +1614,17 @@ export class UIController implements vscode.Disposable {
         profileId: string,
         cliOnly?: boolean
       ) => {
-        await this.handleSwitch(profileId, provider, Boolean(cliOnly));
+        this.pinDeckForCockpitInteraction();
+        await this.handleSwitch(profileId, provider, Boolean(cliOnly), {
+          origin: 'cockpit'
+        });
       },
       onRefreshAll: async (provider: ActiveProviderId) => {
+        this.pinDeckForCockpitInteraction();
         await this.refreshQuota(provider);
       },
       onRefreshSingle: async (provider: ActiveProviderId, profileId: string) => {
+        this.pinDeckForCockpitInteraction();
         if (provider === 'codex') {
           await this.codexQuotaService.refreshProfileQuota(
             profileId,
@@ -963,7 +1638,25 @@ export class UIController implements vscode.Disposable {
               ? live.email.toLowerCase() === prof.email.toLowerCase()
               : live.hasOAuthCreds && this.vault.getState().activeProfileId === prof.id;
             if (isActive) {
-              await this.quotaService.getQuotaSummary(true);
+              const summary = await this.quotaService.getQuotaSummary(true);
+              const summaryHasNoGroups =
+                !summary ||
+                (typeof summary === 'object' &&
+                  Array.isArray(summary.groups) &&
+                  summary.groups.length === 0 &&
+                  !isAntigravityAuthGateStatus(summary.authStatus));
+              if (
+                summaryHasNoGroups &&
+                typeof (this.quotaService as any).probeActiveAccountHealth === 'function'
+              ) {
+                await (this.quotaService as any)
+                  .probeActiveAccountHealth(
+                    this.vault,
+                    live.email || prof.email,
+                    prof.id
+                  )
+                  .catch(() => null);
+              }
             } else {
               await this.quotaService.refreshInactiveProfile(prof, this.vault, true);
             }
@@ -972,24 +1665,66 @@ export class UIController implements vscode.Disposable {
         await this.update(true);
       },
       onSaveActive: async (provider: ActiveProviderId) => {
+        this.pinDeckForCockpitInteraction();
         await this.handleSaveCurrent(provider);
       },
       onAddAccount: async (provider: ActiveProviderId) => {
+        this.pinDeckForCockpitInteraction();
         await this.handleAddAccount(provider);
       },
       onVerifyAccount: async (provider: ActiveProviderId, profileId?: string) => {
+        this.pinDeckForCockpitInteraction();
         if (provider === 'antigravity') {
           await this.handleVerifyAccount(profileId);
         }
       },
       onRenameProfile: async (provider: ActiveProviderId, profileId: string) => {
+        this.pinDeckForCockpitInteraction();
         await this.handleRename(profileId, provider);
       },
       onDeleteProfile: async (provider: ActiveProviderId, profileId: string) => {
+        this.pinDeckForCockpitInteraction();
         await this.handleDelete(profileId, provider);
       },
       onViewDetails: async (provider: ActiveProviderId, profileId: string) => {
+        this.pinDeckForCockpitInteraction();
         await this.showQuotaDetails(profileId, provider);
+      },
+      onToggleFailoverEnabled: async (provider: ActiveProviderId) => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleToggleFailoverEnabled(provider);
+      },
+      onToggleFailoverProfile: async (provider: ActiveProviderId, profileId: string) => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleToggleFailoverProfile(provider, profileId);
+      },
+      onMoveFailoverProfile: async (
+        provider: ActiveProviderId,
+        profileId: string,
+        direction: 'up' | 'down'
+      ) => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleMoveFailoverProfile(provider, profileId, direction);
+      },
+      onClearFailoverRail: async (provider: ActiveProviderId) => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleClearFailoverRail(provider);
+      },
+      onCutNowCodex: async () => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleCutNowCodex();
+      },
+      onCancelCodexDrain: async () => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleCancelCodexDrain();
+      },
+      onCutNowAntigravity: async () => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleCutNowAntigravity();
+      },
+      onCancelAntigravityDrain: async () => {
+        this.pinDeckForCockpitInteraction();
+        await this.handleCancelAntigravityDrain();
       },
       onVisibilityChanged: (visible: boolean) => {
         this.handleCockpitVisibilityChanged(visible);
@@ -1018,7 +1753,7 @@ export class UIController implements vscode.Disposable {
 
     const isManual = options?.manual !== false;
     if (isManual) {
-      this.manualProviderPinUntil = Date.now() + 1200;
+      this.pinDeckForCockpitInteraction(1200, 12_000);
     }
 
     if (this.selectedProvider === next && this.lastFrame) {
@@ -1026,13 +1761,13 @@ export class UIController implements vscode.Disposable {
     }
 
     this.selectedProvider = next;
+    const host = this.getHostKey();
+    if (host === 'vscode' && typeof this.workspaceState?.update === 'function') {
+      void Promise.resolve(
+        this.workspaceState.update('charlier.selectedProvider', next)
+      ).catch(() => {});
+    }
     if (isManual) {
-      const host = this.getHostKey();
-      if (host === 'vscode' && typeof this.workspaceState?.update === 'function') {
-        void Promise.resolve(
-          this.workspaceState.update('charlier.selectedProvider', next)
-        ).catch(() => {});
-      }
       if (typeof this.vault.setSelectedProviderForHost === 'function') {
         if (host === 'vscode') {
           this.vault.setSelectedProviderForHost('vscode', next);
@@ -1066,17 +1801,60 @@ export class UIController implements vscode.Disposable {
       : 'vscode';
   }
 
+  private isFocusAutoSwitchBlocked(
+    source: 'editor' | 'terminal' | 'stream' | 'artifact'
+  ): boolean {
+    const now = Date.now();
+    if (now < this.manualProviderPinUntil) return true;
+    // Hard-lock the currently viewed deck during an active switch, mid-turn drain banner
+    // (`Switching -> B` / `Cut Now`), pending external sync (`Syncing -> B`), or active login/verify
+    // flow so background provider activity never flips Cockpit out from under the user.
+    if (this.switchesInFlight.has(this.selectedProvider)) return true;
+    if (
+      this.selectedProvider === 'codex' &&
+      (this.pendingCodexDrain || this.codexQuotaService.getPendingExternalAuthSync?.())
+    ) {
+      return true;
+    }
+    if (
+      this.selectedProvider === 'antigravity' &&
+      (this.pendingAntigravityDrain || this.pendingAntigravityExternalSync)
+    ) {
+      return true;
+    }
+    if (this.isAwaitingNewLogin() && this.awaitingLoginProvider === this.selectedProvider) {
+      return true;
+    }
+    if (source === 'stream' || source === 'artifact') {
+      if (now < this.cockpitStreamPinUntil) return true;
+      if (
+        this.selectedProvider === 'codex' &&
+        (this.codexQuotaService.getActiveWorkSummary?.()?.totalBlockingCount || 0) > 0
+      ) {
+        return true;
+      }
+      if (
+        source === 'stream' &&
+        this.selectedProvider === 'antigravity' &&
+        now - this.lastOwnedAgyStreamAt < 10_000
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public handleFocusSignal(
     target: ActiveProviderId,
-    source: 'editor' | 'terminal' | 'stream'
+    source: 'editor' | 'terminal' | 'stream' | 'artifact'
   ): void {
     if (this.disposed) return;
     const autoMode = vscode.workspace
       .getConfiguration('charlier')
       .get<string>('autoSwitchProvider', 'auto');
     if (autoMode === 'off') return;
-    if (Date.now() < this.manualProviderPinUntil) return;
     if (this.selectedProvider === target) return;
+    if (this.isFocusAutoSwitchBlocked(source)) return;
     if (
       source !== 'terminal' &&
       source !== 'stream' &&
@@ -1090,8 +1868,8 @@ export class UIController implements vscode.Disposable {
     this.autoSwitchDebounceTimer = setTimeout(() => {
       this.autoSwitchDebounceTimer = null;
       if (this.disposed) return;
-      if (Date.now() < this.manualProviderPinUntil) return;
       if (this.selectedProvider === target) return;
+      if (this.isFocusAutoSwitchBlocked(source)) return;
       this.switchProvider(target, { manual: false }).catch(() => {});
     }, 15);
   }
@@ -1274,6 +2052,30 @@ export class UIController implements vscode.Disposable {
       }
     }
 
+    // Strict N-window in-RAM Hero pinning: while a busy sibling window is draining its
+    // outgoing Account A turn before syncing onto Account B (`pendingAntigravityExternalSync`),
+    // pin `agyLive` to Account A BEFORE reading disk auth health so Account B's `unverified`/`revoked`
+    // state on disk can never bleed onto Account A or mutate Account A's metadata.
+    const pinnedAgyEmail = this.pendingAntigravityExternalSync?.fromEmail?.trim() || null;
+    let agyActiveProfile: ProfileMetadata | null = null;
+    let agyIsUnsavedSession = false;
+    if (pinnedAgyEmail) {
+      agyLive.email = pinnedAgyEmail;
+      agyLive.hasOAuthCreds = true;
+      const pinnedMatch = agyProfiles.find(
+        (p) => p.email.toLowerCase() === pinnedAgyEmail.toLowerCase()
+      );
+      agyLive.authStatus = pinnedMatch?.authStatus;
+      agyLive.authErrorCode = pinnedMatch?.authErrorCode;
+      agyLive.authErrorMessage = pinnedMatch?.authErrorMessage;
+      agyLive.validationUrl = pinnedMatch?.validationUrl;
+      if (pinnedMatch) {
+        agyActiveProfile = pinnedMatch;
+      } else {
+        agyIsUnsavedSession = true;
+      }
+    }
+
     const agyAuthHealth = (this.quotaService as any).getActiveAuthHealth?.(agyLive.email);
     if (agyAuthHealth) {
       agyLive.authStatus = agyAuthHealth.authStatus;
@@ -1283,20 +2085,25 @@ export class UIController implements vscode.Disposable {
         agyLive.validationUrl = agyAuthHealth.validationUrl;
       }
     }
-    if (agyQuota?.authStatus === 'unverified') {
-      agyLive.authStatus = 'unverified';
-      agyLive.authErrorCode = agyQuota.authErrorCode || 'VALIDATION_REQUIRED';
-      agyLive.authErrorMessage = agyQuota.authErrorMessage;
-      if (agyQuota.validationUrl) {
-        agyLive.validationUrl = agyQuota.validationUrl;
+    if (
+      isAntigravityAuthGateStatus(agyQuota?.authStatus) &&
+      (!pinnedAgyEmail || !agyQuota?.email || quotaMatchesIdentity(agyQuota.email, pinnedAgyEmail))
+    ) {
+      agyLive.authStatus = agyQuota!.authStatus;
+      agyLive.authErrorCode =
+        agyQuota!.authErrorCode ||
+        (agyQuota!.authStatus === 'unverified' ? 'VALIDATION_REQUIRED' : agyLive.authErrorCode);
+      agyLive.authErrorMessage = agyQuota!.authErrorMessage || agyLive.authErrorMessage;
+      if (agyQuota!.validationUrl) {
+        agyLive.validationUrl = agyQuota!.validationUrl;
       }
     }
 
     const agyAuthenticated = Boolean(agyLive.email || agyLive.hasOAuthCreds);
-    let agyActiveProfile: ProfileMetadata | null = null;
-    let agyIsUnsavedSession = false;
 
-    if (agyLive.email) {
+    if (pinnedAgyEmail) {
+      // Already pinned to in-RAM Account A above; never mutate disk `activeProfileId`.
+    } else if (agyLive.email) {
       const matched = agyProfiles.find(
         (p) => p.email.toLowerCase() === agyLive.email!.toLowerCase()
       );
@@ -1324,7 +2131,7 @@ export class UIController implements vscode.Disposable {
     } else if (agyState.activeProfileId) {
       const stateProfile =
         agyProfiles.find((p) => p.id === agyState.activeProfileId) || null;
-      if (agyAuthenticated || stateProfile?.authStatus === 'unverified') {
+      if (agyAuthenticated || isAntigravityAuthGateStatus(stateProfile?.authStatus)) {
         agyActiveProfile = stateProfile;
       }
     }
@@ -1345,49 +2152,100 @@ export class UIController implements vscode.Disposable {
     }
 
     let agyLiveMetrics: CachedQuotaMetric | null = null;
+    let agyQuotaForFrame: QuotaSummary | null = null;
     const agyQuotaMatchesLive =
       quotaMatchesIdentity(agyQuota?.email, agyLive.email) ||
       (this.cliAntigravityProfileId !== null &&
         quotaMatchesIdentity(agyQuota?.email, agyActiveProfile?.email ?? null));
     if (
       agyActiveProfile &&
-      agyLive.authStatus === 'unverified' &&
+      isAntigravityAuthGateStatus(agyLive.authStatus) &&
       (!agyQuota || agyQuota.groups.length === 0) &&
-      quotaMatchesIdentity(agyLive.email, agyActiveProfile.email)
+      (!agyLive.email || quotaMatchesIdentity(agyLive.email, agyActiveProfile.email))
     ) {
-      this.vault.updateProfileAuthHealth(agyActiveProfile.id, {
-        authStatus: 'unverified',
-        authErrorCode: agyLive.authErrorCode || 'VALIDATION_REQUIRED',
-        authErrorMessage: agyLive.authErrorMessage,
-        validationUrl: agyLive.validationUrl || agyActiveProfile.validationUrl,
-        authCheckedAt: Date.now()
-      });
-      agyActiveProfile.authStatus = 'unverified';
-      agyActiveProfile.authErrorCode = agyLive.authErrorCode || 'VALIDATION_REQUIRED';
-      agyActiveProfile.authErrorMessage = agyLive.authErrorMessage;
-      if (agyLive.validationUrl) {
-        agyActiveProfile.validationUrl = agyLive.validationUrl;
+      const nextStatus = agyLive.authStatus as 'unverified' | 'revoked' | 'expired';
+      const nextCode =
+        agyLive.authErrorCode ||
+        (nextStatus === 'unverified' ? 'VALIDATION_REQUIRED' : agyActiveProfile.authErrorCode);
+      const nextMsg = agyLive.authErrorMessage || agyActiveProfile.authErrorMessage;
+      const nextUrl = agyLive.validationUrl || agyActiveProfile.validationUrl;
+      this.antigravityPanelOnAuthGate = true;
+      if (
+        agyActiveProfile.authStatus !== nextStatus ||
+        agyActiveProfile.authErrorCode !== nextCode ||
+        agyActiveProfile.validationUrl !== nextUrl
+      ) {
+        this.vault.updateProfileAuthHealth(agyActiveProfile.id, {
+          authStatus: nextStatus,
+          authErrorCode: nextCode,
+          authErrorMessage: nextMsg,
+          validationUrl: nextUrl,
+          authCheckedAt: Date.now()
+        });
+      }
+      agyActiveProfile.authStatus = nextStatus;
+      agyActiveProfile.authErrorCode = nextCode;
+      agyActiveProfile.authErrorMessage = nextMsg;
+      if (nextUrl) {
+        agyActiveProfile.validationUrl = nextUrl;
       }
     }
     if (agyQuotaMatchesLive && agyQuota && agyQuota.groups.length > 0) {
-      agyLiveMetrics = this.quotaService.parseMetrics(
-        agyQuota,
-        agyActiveProfile?.planOverride
+      const diskAgyQuota = agyActiveProfile?.cachedQuota || null;
+      const diskAgyUpdatedAt = diskAgyQuota?.updatedAt || 0;
+      const liveQuotaFetchedAt = agyQuota.fetchedAt || 0;
+      const diskAgyIsFresher = Boolean(
+        agyActiveProfile &&
+          diskAgyQuota &&
+          diskAgyUpdatedAt > liveQuotaFetchedAt &&
+          agyQuota.email?.toLowerCase() === agyActiveProfile.email.toLowerCase()
       );
+      if (diskAgyIsFresher && diskAgyQuota) {
+        // Another window already wrote a fresher Antigravity quota snapshot to metadata.json
+        // than this window's older in-memory QuotaSummary: render the fresher disk snapshot
+        // across Cockpit, Hover Overlay, and Status Bar instead of reverting to stale RAM.
+        agyLiveMetrics = diskAgyQuota;
+        agyQuotaForFrame = null;
+        (this.quotaService as any).invalidateSummaryIfOlderThan?.(diskAgyUpdatedAt);
+      } else {
+        agyLiveMetrics = this.quotaService.parseMetrics(
+          agyQuota,
+          agyActiveProfile?.planOverride
+        );
+        agyQuotaForFrame = agyQuota;
+      }
       if (quotaMatchesIdentity(agyQuota.email, agyLive.email)) {
         agyLive.authStatus = 'ok';
         delete agyLive.authErrorCode;
         delete agyLive.authErrorMessage;
         delete agyLive.validationUrl;
+        if (
+          this.antigravityPanelOnAuthGate &&
+          !isAntigravityAuthGateStatus(agyQuota.authStatus)
+        ) {
+          this.antigravityPanelOnAuthGate = false;
+          if (this.awaitingLoginProvider === 'antigravity') {
+            this.stopAwaitingLoginWatch();
+          }
+        }
       }
       if (agyActiveProfile && agyQuota.email?.toLowerCase() === agyActiveProfile.email.toLowerCase()) {
-        this.vault.updateProfileCachedQuota(agyActiveProfile.id, agyLiveMetrics);
-        agyActiveProfile.cachedQuota = agyLiveMetrics;
+        if (
+          !diskAgyIsFresher &&
+          agyLiveMetrics &&
+          this.writeAntigravityCachedQuotaIfFresher(agyActiveProfile, agyLiveMetrics)
+        ) {
+          agyActiveProfile.cachedQuota = agyLiveMetrics;
+        }
+        if (!this.pendingAntigravityExternalSync && agyQuota.email) {
+          this.lastHydratedAntigravityEmail = agyQuota.email.trim().toLowerCase();
+        }
         const wasRevokedOrExpired =
           agyActiveProfile.authStatus === 'revoked' ||
           agyActiveProfile.authStatus === 'expired';
         const wasUnverified = agyActiveProfile.authStatus === 'unverified';
         if (wasRevokedOrExpired || wasUnverified) {
+          this.antigravityPanelOnAuthGate = false;
           this.vault.updateProfileAuthHealth(agyActiveProfile.id, {
             authStatus: 'ok',
             authCheckedAt: Date.now()
@@ -1436,11 +2294,27 @@ export class UIController implements vscode.Disposable {
     const codexProfiles = this.codexVault.listProfiles();
     const codexLive = this.codexVault.getLiveSessionInfo();
     const codexSvc = this.codexQuotaService as any;
-    const codexAuthHealth = codexSvc.getActiveAuthHealth?.(codexLive);
-    if (codexAuthHealth) {
-      codexLive.authStatus = codexAuthHealth.authStatus;
-      codexLive.authErrorCode = codexAuthHealth.authErrorCode;
-      codexLive.authErrorMessage = codexAuthHealth.authErrorMessage;
+
+    // Strict N-window in-RAM Hero pinning for Codex: resolve pending external sync BEFORE
+    // reading `codexAuthHealth` from disk so Account B's `revoked`/`expired` health can never
+    // bleed onto in-RAM Account A while draining behind `Syncing -> B`.
+    const pendingCodexExt = this.codexQuotaService.getPendingExternalAuthSync?.() || null;
+    const pinnedCodexIdentity =
+      pendingCodexExt && (pendingCodexExt.prevEmail || pendingCodexExt.prevAccountId)
+        ? {
+            email: pendingCodexExt.prevEmail || undefined,
+            accountId: pendingCodexExt.prevAccountId || undefined
+          }
+        : null;
+
+    let codexAuthHealth: any = null;
+    if (!pinnedCodexIdentity) {
+      codexAuthHealth = codexSvc.getActiveAuthHealth?.(codexLive);
+      if (codexAuthHealth) {
+        codexLive.authStatus = codexAuthHealth.authStatus;
+        codexLive.authErrorCode = codexAuthHealth.authErrorCode;
+        codexLive.authErrorMessage = codexAuthHealth.authErrorMessage;
+      }
     }
     const codexAuthenticated = Boolean(
       codexLive.email || codexLive.accountId || codexLive.hasOAuthCreds
@@ -1450,7 +2324,27 @@ export class UIController implements vscode.Disposable {
     let codexActiveProfile: ProfileMetadata | null = null;
     let codexIsUnsavedSession = false;
 
-    if (codexAuthenticated) {
+    if (pinnedCodexIdentity) {
+      const pinnedCodexProfile = this.codexVault.findMatchingProfile(pinnedCodexIdentity);
+      if (pinnedCodexProfile) {
+        codexActiveProfile = pinnedCodexProfile;
+        codexLive.email = pinnedCodexProfile.email;
+        codexLive.accountId = pinnedCodexProfile.accountId;
+        codexLive.authStatus = pinnedCodexProfile.authStatus;
+        codexLive.authErrorCode = pinnedCodexProfile.authErrorCode;
+        codexLive.authErrorMessage = pinnedCodexProfile.authErrorMessage;
+        if (pinnedCodexProfile.authMode) {
+          codexLive.authMode = pinnedCodexProfile.authMode;
+        }
+      } else {
+        if (pinnedCodexIdentity.email) codexLive.email = pinnedCodexIdentity.email;
+        if (pinnedCodexIdentity.accountId) codexLive.accountId = pinnedCodexIdentity.accountId;
+        delete codexLive.authStatus;
+        delete codexLive.authErrorCode;
+        delete codexLive.authErrorMessage;
+        codexIsUnsavedSession = Boolean(codexLive.email || codexLive.accountId);
+      }
+    } else if (codexAuthenticated) {
       if (codexMatched) {
         const pinnedIdeCodexId = this.vault.getState().activeCodexProfileId;
         const pinnedIdeCodexProfile =
@@ -1522,18 +2416,19 @@ export class UIController implements vscode.Disposable {
       }
     }
     const needsLiveCodexMetric =
-      (codexIsUnsavedSession && codexLive.authMode !== 'apikey') ||
-      (Boolean(
-        codexActiveProfile &&
-          codexActiveProfile.authMode !== 'apikey'
-      ) &&
-        needsCodexLiveProbe(
-          rawCodexLiveMetric,
-          codexActiveProfile?.authStatus,
-          codexAuthHealth?.authStatus,
-          Date.now(),
-          45000
-        ));
+      !pendingCodexExt &&
+      ((codexIsUnsavedSession && codexLive.authMode !== 'apikey') ||
+        (Boolean(
+          codexActiveProfile &&
+            codexActiveProfile.authMode !== 'apikey'
+        ) &&
+          needsCodexLiveProbe(
+            rawCodexLiveMetric,
+            codexActiveProfile?.authStatus,
+            codexAuthHealth?.authStatus,
+            Date.now(),
+            45000
+          )));
     if (needsLiveCodexMetric && typeof codexSvc.getActiveQuotaSummary === 'function') {
       const cachedSummary = codexSvc.getCachedSummary?.();
       const cachedMetric = codexSvc.getCachedMetric?.();
@@ -1546,7 +2441,12 @@ export class UIController implements vscode.Disposable {
               (codexLive.email &&
                 cachedSummary.email?.toLowerCase() === codexLive.email.toLowerCase()))
         );
-      if (cacheMatchesLive) {
+      if (
+        cacheMatchesLive &&
+        cachedMetric &&
+        (!rawCodexLiveMetric ||
+          (cachedMetric.updatedAt || 0) >= (rawCodexLiveMetric.updatedAt || 0))
+      ) {
         rawCodexLiveMetric = cachedMetric;
       } else if (
         !rawCodexLiveMetric &&
@@ -1568,6 +2468,14 @@ export class UIController implements vscode.Disposable {
           : true);
 
       if (codexIsUnsavedSession && !rawCodexLiveMetric) {
+        const wasBrokenInitial = Boolean(
+          isCodexReauthPending ||
+            (codexActiveProfile &&
+              (codexActiveProfile.authStatus === 'revoked' ||
+                codexActiveProfile.authStatus === 'expired' ||
+                (this.pendingReauthTarget?.provider === 'codex' &&
+                  this.pendingReauthTarget.profileId === codexActiveProfile.id)))
+        );
         // First render of a brand-new unsaved Codex session: resolve its ~120ms wham/usage
         // snapshot immediately (even on a fast update) so the Hero dial mounts at its real capacity
         // instead of flashing empty.
@@ -1582,6 +2490,15 @@ export class UIController implements vscode.Disposable {
         ]);
         if (initialRes?.metric) {
           rawCodexLiveMetric = initialRes.metric;
+          if (codexActiveProfile && wasBrokenInitial) {
+            this.notifiedReauthKeys.delete(`codex:${codexActiveProfile.id}`);
+            const latestProfile =
+              this.codexVault
+                .listProfiles()
+                .find((p) => p.id === codexActiveProfile.id) || codexActiveProfile;
+            this.notifyProfileReauthenticated('codex', latestProfile);
+          }
+          void this.evaluateAutoFailover('codex', { liveMetrics: initialRes.metric }).catch(() => {});
         }
       } else if (!fast && !cacheIsFresh) {
         const wasBrokenBeforeProbe = Boolean(
@@ -1595,6 +2512,9 @@ export class UIController implements vscode.Disposable {
           .getActiveQuotaSummary(this.codexVault, isCodexReauthPending)
           .then((res) => {
             if (!this.disposed && res?.metric) {
+              if (this.codexPanelOnAuthGate && this.awaitingLoginProvider !== 'codex') {
+                this.codexPanelOnAuthGate = false;
+              }
               if (codexActiveProfile) {
                 this.notifiedReauthKeys.delete(`codex:${codexActiveProfile.id}`);
                 if (wasBrokenBeforeProbe) {
@@ -1607,6 +2527,7 @@ export class UIController implements vscode.Disposable {
                 }
               }
               this.scheduleUpdate(60, true);
+              void this.evaluateAutoFailover('codex', { liveMetrics: res.metric }).catch(() => {});
             } else if (!this.disposed && !isCodexReauthPending) {
               const latestHealth = codexSvc.getActiveAuthHealth?.(codexLive);
               if (
@@ -1641,7 +2562,7 @@ export class UIController implements vscode.Disposable {
         activeProfile: agyActiveProfile,
         live: agyLive,
         authenticated: agyAuthenticated,
-        quota: agyQuotaMatchesLive ? agyQuota : null,
+        quota: agyQuotaForFrame ?? (agyQuotaMatchesLive && !agyLiveMetrics ? agyQuota : null),
         isUnsaved: agyIsUnsavedSession,
         metrics: agyLiveMetrics,
         cliProfileId:
@@ -1669,6 +2590,26 @@ export class UIController implements vscode.Disposable {
       this.lastProviderFullUpdateAt[providerAtStart] = Date.now();
     }
     this.renderFrame(frame);
+
+    if (!fast && !this.disposed) {
+      if (
+        !this.pendingAntigravityExternalSync &&
+        agyQuotaMatchesLive &&
+        agyQuotaForFrame &&
+        agyQuotaForFrame.groups.length > 0
+      ) {
+        void this.evaluateAutoFailover('antigravity', {
+          liveSummary: agyQuotaForFrame,
+          liveMetrics: agyLiveMetrics
+        }).catch(() => {});
+      }
+      if (!pendingCodexExt && codexLiveMetrics && !isCodexReauthPending) {
+        const codexSvcCached = (this.codexQuotaService as any).getCachedMetric?.();
+        if (codexSvcCached && codexSvcCached.updatedAt === rawCodexLiveMetric?.updatedAt) {
+          void this.evaluateAutoFailover('codex', { liveMetrics: codexLiveMetrics }).catch(() => {});
+        }
+      }
+    }
 
     if (agyIsUnsavedSession && agyLive.email) {
       const normAgyEmail = agyLive.email.trim().toLowerCase();
@@ -1731,6 +2672,7 @@ export class UIController implements vscode.Disposable {
         .then((late) => {
           if (!this.disposed && late) {
             this.scheduleUpdate(60, true);
+            void this.evaluateAutoFailover('antigravity', { liveSummary: late }).catch(() => {});
           }
         })
         .catch(() => {});
@@ -1764,6 +2706,9 @@ export class UIController implements vscode.Disposable {
     }
 
     if (this.sidebar) {
+      const agyRail = this.getFailoverRailSafe('antigravity');
+      const codexRail = this.getFailoverRailSafe('codex');
+      const failoverThresholdPct = this.getFailoverThresholdPct();
       this.sidebar.render({
         selectedProvider: this.selectedProvider,
         antigravity: {
@@ -1771,6 +2716,33 @@ export class UIController implements vscode.Disposable {
           activeProfileId: agy.activeProfile?.id || null,
           cliProfileId: agy.cliProfileId,
           claimedProfileIds: Array.from(this.getClaimedProfileIds('antigravity')),
+          failoverEnabled: agyRail.enabled,
+          failoverQueue: agyRail.queue,
+          failoverThresholdPct,
+          pendingDrain: this.pendingAntigravityDrain
+            ? {
+                targetProfileId: this.pendingAntigravityDrain.targetProfileId,
+                targetProfileName: this.pendingAntigravityDrain.targetProfileName,
+                isAutoFailover: this.pendingAntigravityDrain.isAutoFailover,
+                activeTurnCount: Math.max(1, this.pendingAntigravityDrain.activeCount),
+                hasWaitingPrompt: this.pendingAntigravityDrain.hasWaitingPrompt,
+                hasDaemonTasks: this.pendingAntigravityDrain.hasDaemonTasks,
+                hasBackgroundOnly: this.pendingAntigravityDrain.hasBackgroundOnly,
+                siblingWindowCount: this.pendingAntigravityDrain.siblingWindowCount,
+                hasLocalWork: this.pendingAntigravityDrain.hasLocalWork
+              }
+            : this.pendingAntigravityExternalSync
+              ? {
+                  targetProfileId: '__external_sync__',
+                  targetProfileName: this.pendingAntigravityExternalSync.targetProfileName,
+                  isAutoFailover: false,
+                  activeTurnCount: Math.max(1, this.pendingAntigravityExternalSync.activeCount),
+                  hasWaitingPrompt: this.pendingAntigravityExternalSync.hasWaitingPrompt,
+                  hasDaemonTasks: this.pendingAntigravityExternalSync.hasDaemonTasks,
+                  hasBackgroundOnly: this.pendingAntigravityExternalSync.hasBackgroundOnly,
+                  isExternalSync: true
+                }
+              : null,
           sessionKind: agy.activeProfile ? 'saved' : agy.isUnsaved ? 'unsaved' : agy.authenticated ? 'unidentified' : 'none',
           liveSession: agy.live,
           liveMetrics: agy.metrics,
@@ -1781,6 +2753,38 @@ export class UIController implements vscode.Disposable {
           activeProfileId: codex.activeProfile?.id || null,
           cliProfileId: codex.cliProfileId,
           claimedProfileIds: Array.from(this.getClaimedProfileIds('codex')),
+          failoverEnabled: codexRail.enabled,
+          failoverQueue: codexRail.queue,
+          failoverThresholdPct,
+          pendingDrain: (() => {
+            const codexWork = this.getCodexActiveWorkSummary();
+            const activeTurnCount = Math.max(1, codexWork.totalBlockingCount);
+            const hasWaitingPrompt = codexWork.waitingThreadIds.length > 0;
+            const hasBackgroundOnly = codexWork.hasBackgroundOnly;
+            if (this.pendingCodexDrain) {
+              return {
+                targetProfileId: this.pendingCodexDrain.targetProfileId,
+                targetProfileName: this.pendingCodexDrain.targetProfileName,
+                isAutoFailover: this.pendingCodexDrain.isAutoFailover,
+                activeTurnCount,
+                hasWaitingPrompt,
+                hasBackgroundOnly
+              };
+            }
+            const extSync = this.codexQuotaService.getPendingExternalAuthSync?.();
+            if (extSync) {
+              return {
+                targetProfileId: '__external_sync__',
+                targetProfileName: extSync.targetName,
+                isAutoFailover: false,
+                activeTurnCount,
+                hasWaitingPrompt,
+                hasBackgroundOnly,
+                isExternalSync: true
+              };
+            }
+            return null;
+          })(),
           sessionKind: codex.activeProfile ? 'saved' : codex.isUnsaved ? 'unsaved' : codex.authenticated ? 'unidentified' : 'none',
           liveSession: codex.live,
           liveMetrics: codex.metrics
@@ -1798,10 +2802,12 @@ export class UIController implements vscode.Disposable {
     quotaText: string,
     minPct: number | null,
     nextTooltip: vscode.MarkdownString | string,
-    claimedCount = 0
+    claimedCount = 0,
+    queuedDrainTargetName?: string | null,
+    allPoolsDepleted = true
   ): void {
     const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
-    const nextText = formatUnifiedStatusBarText({
+    const baseText = formatUnifiedStatusBarText({
       provider,
       label,
       needsReauth,
@@ -1811,11 +2817,16 @@ export class UIController implements vscode.Disposable {
       claimedCount,
       includeHoverCue: false
     });
+    const nextText =
+      queuedDrainTargetName && !needsReauth && !needsVerification
+        ? `${baseText} · $(sync~spin) → ${this.truncate(queuedDrainTargetName, 10)}`
+        : baseText;
     const tone = resolveQuotaTone(
       showStatusBarQuota ? minPct : null,
       provider,
       needsReauth,
-      needsVerification
+      needsVerification,
+      allPoolsDepleted
     );
     const resolvedColorId = tone.bgId ? undefined : tone.colorId;
     const statusSuffix = needsReauth
@@ -1823,7 +2834,9 @@ export class UIController implements vscode.Disposable {
       : needsVerification
         ? ', verification needed'
         : showStatusBarQuota && minPct === 0
-          ? ', quota depleted'
+          ? allPoolsDepleted
+            ? ', quota depleted'
+            : ', pool depleted'
           : showStatusBarQuota && minPct !== null && minPct < 15
             ? ', low quota'
             : '';
@@ -1919,22 +2932,25 @@ export class UIController implements vscode.Disposable {
       activeStatus === 'revoked' || activeStatus === 'expired';
     const needsVerification =
       !needsReauth && activeStatus === 'unverified';
-    const { quotaText, minPct } = showStatusBarQuota
+    const { quotaText, minPct, allPoolsDepleted } = showStatusBarQuota
       ? formatAntigravityStatusBarSummary({
           activeProfile,
           liveEmail: live.email,
           quota,
-          liveMetrics
+          liveMetrics,
+          activeAuthStatus: activeStatus
         })
-      : { quotaText: '', minPct: null };
+      : { quotaText: '', minPct: null, allPoolsDepleted: false };
 
     const agyClaimedIds = this.getClaimedProfileIds('antigravity');
+    const agyFailoverRail = this.getFailoverRailSafe('antigravity');
     const nextTooltip = this.quotaService.buildAccountsHoverTooltip(
       profiles,
       activeProfile?.id || null,
       live.email,
       quota,
-      agyClaimedIds
+      agyClaimedIds,
+      agyFailoverRail
     );
     this.applyUnifiedStatusBar(
       'antigravity',
@@ -1945,7 +2961,11 @@ export class UIController implements vscode.Disposable {
       quotaText,
       minPct,
       nextTooltip,
-      agyClaimedIds.size
+      agyClaimedIds.size,
+      this.pendingAntigravityDrain?.targetProfileName ??
+        this.pendingAntigravityExternalSync?.targetProfileName ??
+        null,
+      allPoolsDepleted
     );
   }
 
@@ -1980,28 +3000,28 @@ export class UIController implements vscode.Disposable {
       activeStatus === 'revoked' || activeStatus === 'expired';
     const needsVerification =
       !needsReauth && activeStatus === 'unverified';
-    const p5h =
+    const activeCodexPlan =
+      activeProfile?.planOverride ||
+      liveMetrics?.plan ||
+      activeProfile?.cachedQuota?.plan ||
+      live.planTier ||
+      null;
+    const codexLayout =
       showStatusBarQuota && liveMetrics
-        ? percentFromText(liveMetrics.codex5h)
+        ? resolveCodexWindowLayout(liveMetrics, activeCodexPlan)
         : null;
-    const p7d =
-      showStatusBarQuota && liveMetrics
-        ? percentFromText(liveMetrics.codex7d)
-        : null;
-    const candidates = [p5h, p7d].filter((n): n is number => n !== null);
-    const minPct = candidates.length > 0 ? Math.min(...candidates) : null;
-    const parts: string[] = [];
-    if (p5h !== null) parts.push(`5h ${p5h}%`);
-    if (p7d !== null) parts.push(`7d ${p7d}%`);
-    const quotaText = parts.join(' · ');
+    const minPct = codexLayout ? codexLayout.effectivePct : null;
+    const quotaText = codexLayout ? codexLayout.statusBarText : '';
 
     const codexClaimedIds = this.getClaimedProfileIds('codex');
+    const codexFailoverRail = this.getFailoverRailSafe('codex');
     const nextTooltip = this.codexQuotaService.buildCodexHoverTooltip(
       profiles,
       activeProfile?.id || null,
       liveMetrics,
       live,
-      codexClaimedIds
+      codexClaimedIds,
+      codexFailoverRail
     );
     this.applyUnifiedStatusBar(
       'codex',
@@ -2012,7 +3032,10 @@ export class UIController implements vscode.Disposable {
       quotaText,
       minPct,
       nextTooltip,
-      codexClaimedIds.size
+      codexClaimedIds.size,
+      this.pendingCodexDrain?.targetProfileName ??
+        this.codexQuotaService.getPendingExternalAuthSync?.()?.targetName ??
+        null
     );
   }
 
@@ -2097,6 +3120,7 @@ export class UIController implements vscode.Disposable {
       if (!this.cliCodexProfileId || this.cliCodexProfileId === matched.id) {
         this.vault.setActiveCodexProfileId(matched.id);
       }
+      this.codexPanelOnAuthGate = false;
       const updatedProfile =
         this.codexVault.listProfiles().find((p) => p.id === matched.id) || matched;
       this.notifyProfileReauthenticated('codex', updatedProfile);
@@ -2109,16 +3133,23 @@ export class UIController implements vscode.Disposable {
     }
 
     const agyLive = await this.vault.getLiveSessionInfoAsync();
-    if (!agyLive.email) {
+    let liveEmail = agyLive.email || null;
+    if (!liveEmail && typeof (this.quotaService as any).peekDaemonIdentityAsync === 'function') {
+      const peek = await (this.quotaService as any).peekDaemonIdentityAsync().catch(() => null);
+      if (peek?.email) {
+        liveEmail = peek.email;
+      }
+    }
+    if (!liveEmail) {
       return false;
     }
     const matched = this.vault
       .listProfiles()
-      .find((p) => p.email.toLowerCase() === agyLive.email!.toLowerCase());
+      .find((p) => p.email.toLowerCase() === liveEmail!.toLowerCase());
     if (!matched) {
       if (
         this.pendingReauthTarget?.provider === 'antigravity' &&
-        agyLive.email.toLowerCase() !==
+        liveEmail.toLowerCase() !==
           this.pendingReauthTarget.email?.toLowerCase()
       ) {
         this.pendingReauthTarget = null;
@@ -2129,15 +3160,42 @@ export class UIController implements vscode.Disposable {
     const pendingMatches =
       this.pendingReauthTarget?.provider === 'antigravity' &&
       this.pendingReauthTarget.profileId === matched.id;
+    const wasUnverified = matched.authStatus === 'unverified';
     const wasBroken =
       matched.authStatus === 'revoked' ||
       matched.authStatus === 'expired' ||
+      wasUnverified ||
       pendingMatches;
     if (!wasBroken) {
       return false;
     }
 
     const summary = await this.quotaService.getQuotaSummary(true).catch(() => null);
+    if (
+      summary &&
+      summary.authStatus === 'unverified' &&
+      summary.email?.toLowerCase() === matched.email.toLowerCase()
+    ) {
+      // User re-authenticated a previously revoked/expired account into Google's verification
+      // gate: persist the freshly rotated OAuth token and transition cleanly to `unverified`.
+      await this.vault.syncActiveCredentialsToProfileAsync(matched.id, {
+        ...agyLive,
+        email: matched.email,
+        authStatus: 'unverified',
+        authErrorCode: summary.authErrorCode || 'VALIDATION_REQUIRED',
+        authErrorMessage: summary.authErrorMessage,
+        validationUrl: summary.validationUrl
+      });
+      this.vault.updateProfileAuthHealth(matched.id, {
+        authStatus: 'unverified',
+        authErrorCode: summary.authErrorCode || 'VALIDATION_REQUIRED',
+        authErrorMessage: summary.authErrorMessage,
+        validationUrl: summary.validationUrl,
+        authCheckedAt: Date.now()
+      });
+      this.scheduleUpdate(60, true);
+      return false;
+    }
     if (
       !summary ||
       !summary.groups?.length ||
@@ -2147,9 +3205,23 @@ export class UIController implements vscode.Disposable {
     }
 
     await this.vault.syncActiveCredentialsToProfileAsync(matched.id);
+    this.vault.updateProfileAuthHealth(matched.id, {
+      authStatus: 'ok',
+      authCheckedAt: Date.now()
+    });
+    this.antigravityPanelOnAuthGate = false;
+    if (this.awaitingLoginProvider === 'antigravity') {
+      this.stopAwaitingLoginWatch();
+    }
     const updatedProfile = this.vault.getProfile(matched.id) || matched;
-    this.notifyProfileReauthenticated('antigravity', updatedProfile);
-    this.scheduleUpdate(60, true);
+    if (wasUnverified && !pendingMatches) {
+      vscode.window.showInformationMessage(
+        `Verified & synced Antigravity profile "${updatedProfile.name}" (${updatedProfile.email}). Live quota unlocked.`
+      );
+    } else {
+      this.notifyProfileReauthenticated('antigravity', updatedProfile);
+    }
+    this.scheduleUpdate(20, true);
     return true;
   }
 
@@ -2327,7 +3399,8 @@ export class UIController implements vscode.Disposable {
         profiles,
         activeProfile?.id || null,
         agyClaimedIds,
-        live.email
+        live.email,
+        'antigravity'
       );
       const activeAgyPools = resolveAntigravityPrimaryPools(
         activeProfile,
@@ -2344,12 +3417,13 @@ export class UIController implements vscode.Disposable {
         provider: 'antigravity',
         profiles,
         activeProfileId: activeProfile?.id || null,
-        activeMinPct: activeAgyPools.avgPct,
+        activeMinPct: activeAgyPools.minPct,
         activeNeedsAction:
           activeAgyStatus === 'revoked' ||
           activeAgyStatus === 'expired' ||
           activeAgyStatus === 'unverified' ||
           (!activeProfile && !authenticated),
+        activePlan: activeAgyPools.plan,
         activePrimaryPools: { gemini: activeAgyPools.gPct, claude: activeAgyPools.cPct },
         claimedProfileIds: agyClaimedIds
       });
@@ -2362,11 +3436,14 @@ export class UIController implements vscode.Disposable {
         const isBestNext = Boolean(
           bestAgyStandby && bestAgyStandby.profile.id === prof.id
         );
-        const cq = prof.cachedQuota;
+        const profBroken = isAntigravityAuthGateStatus(prof.authStatus);
         const planName =
           prof.planOverride ||
-          cq?.plan ||
+          prof.cachedQuota?.plan ||
           (isCurrent && quota ? quota.planTier : 'FREE');
+        const cq = profBroken
+          ? prof.cachedQuota
+          : healExpiredAntigravityMetric(prof.cachedQuota, planName);
 
         const buttons: vscode.QuickInputButton[] = [
           ...(!isCurrent && prof.authStatus !== 'unverified'
@@ -2381,7 +3458,7 @@ export class UIController implements vscode.Disposable {
             : []),
           {
             iconPath: new vscode.ThemeIcon('graph'),
-            tooltip: `Inspect 5h & Weekly Pools for "${prof.name}"`
+            tooltip: `Inspect Quota Pools for "${prof.name}"`
           },
           {
             iconPath: new vscode.ThemeIcon('edit'),
@@ -2403,7 +3480,7 @@ export class UIController implements vscode.Disposable {
             : this.formatProfileDetailLine(cq, planName, isCurrent);
         const cliTag = isClaimed ? '  ·  $(terminal) CLI CLAIMED' : '';
         const nextTag = isBestNext
-          ? `  ·  $(zap) NEXT UP (${bestAgyStandby!.scorePct}%)`
+          ? `  ·  $(zap) NEXT UP (${bestAgyStandby!.isFreeFallback ? `Free · ${bestAgyStandby!.scorePct}%` : `${bestAgyStandby!.scorePct}%`})`
           : '';
         const reauthTag =
           prof.authStatus === 'revoked' || prof.authStatus === 'expired'
@@ -2414,7 +3491,7 @@ export class UIController implements vscode.Disposable {
 
         items.push({
           label: `${isCurrent ? '$(check)' : '$(charlier-antigravity-star)'} ${prof.name}`,
-          description: `${prof.email}  ·  ${planName}${reauthTag}${cliTag}${nextTag}`,
+          description: `${prof.email}  ·  ${formatPlanBadgeLabel(planName)}${reauthTag}${cliTag}${nextTag}`,
           detail: `    ${detailLine}`,
           action: isCurrent ? 'quota' : 'switch',
           profileId: prof.id,
@@ -2673,8 +3750,9 @@ export class UIController implements vscode.Disposable {
             currentQuota,
             session.activeProfile.planOverride
           );
-          this.vault.updateProfileCachedQuota(session.activeProfile.id, parsed);
-          session.activeProfile.cachedQuota = parsed;
+          if (this.writeAntigravityCachedQuotaIfFresher(session.activeProfile, parsed)) {
+            session.activeProfile.cachedQuota = parsed;
+          }
         }
         const nextFingerprint = fingerprintFor(profiles, session, currentQuota);
         if (nextFingerprint !== lastFingerprint) {
@@ -2686,8 +3764,18 @@ export class UIController implements vscode.Disposable {
   }
 
   private async showCodexQuickPickMenu(): Promise<void> {
+    const mergeActiveCodexHealth = (info: LiveSessionInfo): LiveSessionInfo => {
+      const merged: LiveSessionInfo = { ...info };
+      const health = (this.codexQuotaService as any).getActiveAuthHealth?.(merged);
+      if (health) {
+        merged.authStatus = health.authStatus;
+        merged.authErrorCode = health.authErrorCode;
+        merged.authErrorMessage = health.authErrorMessage;
+      }
+      return merged;
+    };
     let profiles = this.codexVault.listProfiles();
-    let live = this.codexVault.getLiveSessionInfo();
+    let live = mergeActiveCodexHealth(this.codexVault.getLiveSessionInfo());
     let activeProfile = this.codexVault.findMatchingProfile(live);
     let cachedCodexMetric =
       this.codexQuotaService.getCachedMetric() ||
@@ -2734,7 +3822,9 @@ export class UIController implements vscode.Disposable {
         const sortedProfiles = sortProfilesForDisplay(
           profiles,
           activeProfile?.id || null,
-          codexClaimedIds
+          codexClaimedIds,
+          null,
+          'codex'
         );
         const activeCodexStatus = resolveEffectiveAuthStatus(
           activeProfile?.authStatus,
@@ -2751,18 +3841,22 @@ export class UIController implements vscode.Disposable {
             : healExpiredCodexMetric(activeCodexRaw),
           activeProfile?.authMode || live.authMode
         );
-        const activeCodexKnown = [
-          percentFromText(activeCodexMetric?.codex5h),
-          percentFromText(activeCodexMetric?.codex7d)
-        ].filter((n): n is number => n !== null);
+        const activeCodexPlan =
+          activeProfile?.planOverride ||
+          activeCodexMetric?.plan ||
+          live.planTier ||
+          ((activeProfile?.authMode || live.authMode) === 'apikey' ? 'API_KEY' : null);
+        const activeCodexLayout = resolveCodexWindowLayout(
+          activeCodexMetric,
+          activeCodexPlan
+        );
         const bestCodexStandby = resolveBestStandbyProfile({
           provider: 'codex',
           profiles,
           activeProfileId: activeProfile?.id || null,
-          activeMinPct: activeCodexKnown.length
-            ? Math.min(...activeCodexKnown)
-            : null,
+          activeMinPct: activeCodexLayout.effectivePct,
           activeNeedsAction: activeCodexNeedsAction,
+          activePlan: activeCodexPlan,
           claimedProfileIds: codexClaimedIds,
           normalizeCodexMetric: (cm, am) =>
             codexMetricForDisplay(healExpiredCodexMetric(cm), am)
@@ -2834,7 +3928,7 @@ export class UIController implements vscode.Disposable {
           );
           const cliTag = isClaimed ? '  ·  $(terminal) CLI CLAIMED' : '';
           const nextTag = isBestNext
-            ? `  ·  $(zap) NEXT UP (${bestCodexStandby!.scorePct}%)`
+            ? `  ·  $(zap) NEXT UP (${bestCodexStandby!.isFreeFallback ? `Free · ${bestCodexStandby!.scorePct}%` : `${bestCodexStandby!.scorePct}%`})`
             : '';
           const reauthTag =
             prof.authStatus === 'revoked' || prof.authStatus === 'expired'
@@ -2843,7 +3937,7 @@ export class UIController implements vscode.Disposable {
 
           items.push({
             label: `${isCurrent ? '$(check)' : '$(charlier-codex-prompt)'} ${prof.name}`,
-            description: `${prof.email}  ·  ${planName}${reauthTag}${cliTag}${nextTag}`,
+            description: `${prof.email}  ·  ${formatPlanBadgeLabel(planName)}${reauthTag}${cliTag}${nextTag}`,
             detail: `    ${detailLine}`,
             action: isCurrent ? 'quota' : 'switch',
             profileId: prof.id,
@@ -3011,7 +4105,7 @@ export class UIController implements vscode.Disposable {
         .then((res) => {
           if (closed || this.disposed) return;
           profiles = this.codexVault.listProfiles();
-          live = this.codexVault.getLiveSessionInfo();
+          live = mergeActiveCodexHealth(this.codexVault.getLiveSessionInfo());
           activeProfile = this.codexVault.findMatchingProfile(live);
           cachedCodexMetric = res?.metric || cachedCodexMetric;
           const next = buildCodexItems();
@@ -3075,7 +4169,7 @@ export class UIController implements vscode.Disposable {
       [
         {
           label: 'Auto-Detect from Daemon',
-          description: `Currently ${profile.cachedQuota?.plan || 'FREE'}`,
+          description: `Currently ${profile.cachedQuota?.plan || 'FREE'} (refreshes immediately)`,
           tier: null as UserPlanTier | null
         },
         {
@@ -3085,10 +4179,32 @@ export class UIController implements vscode.Disposable {
           tier: 'FREE' as UserPlanTier
         },
         {
+          label: 'PLUS',
+          description:
+            'Google AI Plus tier (expanded Gemini + Claude & GPT pools)',
+          tier: 'PLUS' as UserPlanTier
+        },
+        {
           label: 'PRO',
           description:
             'Google AI Pro tier (unified Gemini 4 + Claude & GPT 5h and weekly pools)',
           tier: 'PRO' as UserPlanTier
+        },
+        {
+          label: 'TEAM',
+          description: 'Google AI Team tier (workspace seat pools)',
+          tier: 'TEAM' as UserPlanTier
+        },
+        {
+          label: 'ENTERPRISE',
+          description: 'Google AI Enterprise tier (enterprise workspace pools)',
+          tier: 'ENTERPRISE' as UserPlanTier
+        },
+        {
+          label: 'ULTRA LITE',
+          description:
+            'Google AI Ultra Lite tier (high-capacity Gemini 4 + Claude & GPT pools)',
+          tier: 'ULTRA_LITE' as UserPlanTier
         },
         {
           label: 'ULTRA',
@@ -3099,7 +4215,7 @@ export class UIController implements vscode.Disposable {
       ],
       {
         title: `Plan Tier for "${newName.trim()}"`,
-        placeHolder: `Current tier: ${currentPlan} (choose Auto-Detect or lock a specific tier)`
+        placeHolder: `Current tier: ${formatPlanBadgeLabel(currentPlan)} (choose Auto-Detect or lock a specific tier)`
       }
     );
 
@@ -3113,6 +4229,19 @@ export class UIController implements vscode.Disposable {
     );
     if (updated) {
       await this.update(true);
+      if (planPick && planPick.tier === null) {
+        const live = await this.vault.getLiveSessionInfoAsync().catch(() => null);
+        const isActive = Boolean(
+          (live?.email && live.email.toLowerCase() === updated.email.toLowerCase()) ||
+            (!live?.email && this.vault.getState().activeProfileId === updated.id)
+        );
+        const refreshTask = isActive
+          ? this.quotaService.getQuotaSummary(true)
+          : this.quotaService.refreshInactiveProfile(updated, this.vault, true);
+        void Promise.resolve(refreshTask)
+          .then(() => this.scheduleUpdate(60, true))
+          .catch(() => {});
+      }
       vscode.window.setStatusBarMessage(
         `$(check) Updated profile "${updated.name}"`,
         3500
@@ -3145,21 +4274,3367 @@ export class UIController implements vscode.Disposable {
     return provider;
   }
 
+  private getCodexActiveWorkSummary(): CodexActiveWorkSummary {
+    const fn = (this.codexQuotaService as any).getActiveWorkSummary;
+    if (typeof fn === 'function') {
+      return fn.call(this.codexQuotaService);
+    }
+    const active = this.codexQuotaService.getActiveTurnThreadIds?.() || [];
+    const waiting = this.codexQuotaService.getWaitingForUserThreadIds?.() || [];
+    return {
+      totalBlockingCount: active.length,
+      activeRootThreadIds: active,
+      activeSubagentThreadIds: [],
+      activeBackgroundProcessCount: 0,
+      waitingThreadIds: waiting,
+      hasBackgroundOnly: false
+    };
+  }
+
+  private scheduleCodexDrainReconcile(delayMs = 1500): void {
+    const drain = this.pendingCodexDrain;
+    if (this.disposed || !drain) return;
+    if (drain.reconcileTimer) {
+      clearTimeout(drain.reconcileTimer);
+    }
+    const timer = setTimeout(() => {
+      if (this.pendingCodexDrain !== drain) return;
+      drain.reconcileTimer = null;
+      void this.reconcilePendingCodexDrainOnce(drain).catch(() => {});
+    }, delayMs);
+    (timer as any)?.unref?.();
+    drain.reconcileTimer = timer;
+  }
+
+  private async reconcilePendingCodexDrainOnce(
+    drain: NonNullable<UIController['pendingCodexDrain']>
+  ): Promise<void> {
+    if (this.disposed || this.pendingCodexDrain !== drain || drain.reconcileInFlight) {
+      return;
+    }
+    const reconcileFn = (this.codexQuotaService as any).reconcileActiveCodexWorkAsync;
+    if (typeof reconcileFn !== 'function') return;
+    drain.reconcileInFlight = true;
+    try {
+      const rec = await reconcileFn.call(this.codexQuotaService, 400).catch(() => null);
+      if (this.disposed || this.pendingCodexDrain !== drain) return;
+      if (rec && rec.totalBlockingCount === 0) {
+        await this.executePendingCodexDrain('boundary', { skipPreReconcile: true });
+        return;
+      }
+      if (rec && (rec.prunedThreadIds?.length > 0 || rec.discoveredThreadIds?.length > 0)) {
+        if (this.lastFrame) {
+          this.renderFrame(this.lastFrame);
+        }
+      }
+      this.scheduleCodexDrainReconcile(1500);
+    } finally {
+      if (this.pendingCodexDrain === drain) {
+        drain.reconcileInFlight = false;
+      }
+    }
+  }
+
+  private clearPendingCodexDrain(repaint = true): void {
+    clearCodexDrainLease(this.failoverWindowId);
+    if (!this.pendingCodexDrain) return;
+    if (this.pendingCodexDrain.boundaryTimer) {
+      clearTimeout(this.pendingCodexDrain.boundaryTimer);
+      this.pendingCodexDrain.boundaryTimer = null;
+    }
+    if (this.pendingCodexDrain.reconcileTimer) {
+      clearTimeout(this.pendingCodexDrain.reconcileTimer);
+      this.pendingCodexDrain.reconcileTimer = null;
+    }
+    this.pendingCodexDrain = null;
+    if (repaint && !this.disposed) {
+      if (this.lastFrame) {
+        this.renderFrame(this.lastFrame);
+      } else {
+        this.scheduleUpdate(20, true);
+      }
+    }
+  }
+
+  public handleExternalCodexAuthSwitched(): void {
+    delete this.lastObservedFailoverPools.codex;
+    this.pendingCodexUsageLimitChats.clear();
+    this.pendingCodexUsageLimitGoals.clear();
+    this.pendingCodexUsageLimitAt = 0;
+    this.codexPanelOnAuthGate = false;
+    if (this.pendingCodexDrain) {
+      this.clearPendingCodexDrain(false);
+    }
+  }
+
+  public getPendingCodexDrain(): {
+    targetProfileId: string;
+    targetProfileName: string;
+    isAutoFailover: boolean;
+  } | null {
+    if (!this.pendingCodexDrain) return null;
+    return {
+      targetProfileId: this.pendingCodexDrain.targetProfileId,
+      targetProfileName: this.pendingCodexDrain.targetProfileName,
+      isAutoFailover: this.pendingCodexDrain.isAutoFailover
+    };
+  }
+
+  private queueCodexDrain(params: {
+    targetProfileId: string;
+    targetProfileName: string;
+    isAutoFailover: boolean;
+    autoFailoverReason?: string;
+    isTestCut?: boolean;
+    origin: 'cockpit' | 'external' | 'autopilot';
+    skipCliClaimPrompt?: boolean;
+  }): void {
+    const drainCtx = this.resolveFailoverContext('codex');
+    const currentFromProfileId = drainCtx.activeProfile?.id || null;
+    const initialWork = this.getCodexActiveWorkSummary();
+    const initialActive = Array.from(
+      new Set([...initialWork.activeRootThreadIds, ...initialWork.activeSubagentThreadIds])
+    );
+    const existing = this.pendingCodexDrain;
+    if (existing) {
+      const sameTarget = existing.targetProfileId === params.targetProfileId;
+      existing.targetProfileId = params.targetProfileId;
+      existing.targetProfileName = params.targetProfileName;
+      existing.fromProfileId = existing.fromProfileId ?? currentFromProfileId;
+      existing.isAutoFailover = params.isAutoFailover;
+      existing.autoFailoverReason = params.autoFailoverReason;
+      existing.isTestCut = params.isTestCut;
+      existing.origin = params.origin;
+      existing.skipCliClaimPrompt = sameTarget
+        ? Boolean(params.skipCliClaimPrompt || existing.skipCliClaimPrompt)
+        : Boolean(params.skipCliClaimPrompt);
+      for (const tid of initialActive) {
+        existing.drainedThreadIds.add(tid);
+      }
+    } else {
+      this.pendingCodexDrain = {
+        targetProfileId: params.targetProfileId,
+        targetProfileName: params.targetProfileName,
+        fromProfileId: currentFromProfileId,
+        isAutoFailover: params.isAutoFailover,
+        autoFailoverReason: params.autoFailoverReason,
+        isTestCut: params.isTestCut,
+        origin: params.origin,
+        queuedAt: Date.now(),
+        drainedThreadIds: new Set(initialActive),
+        usageLimitThreadIds: new Set(),
+        usageLimitGoalIds: new Set(),
+        boundaryTimer: null,
+        reconcileTimer: null,
+        reconcileInFlight: false,
+        skipCliClaimPrompt: params.skipCliClaimPrompt
+      };
+    }
+
+    if (params.isAutoFailover && !params.isTestCut) {
+      writeCodexDrainLease({
+        windowId: this.failoverWindowId,
+        pid: process.pid,
+        fromProfileId: currentFromProfileId,
+        toProfileId: params.targetProfileId,
+        leasedAt: Date.now()
+      });
+    } else {
+      clearCodexDrainLease(this.failoverWindowId);
+    }
+
+    if (this.lastFrame) {
+      this.renderFrame(this.lastFrame);
+    } else {
+      this.scheduleUpdate(10, true);
+    }
+
+    const codexWaitHint = initialWork.hasBackgroundOnly
+      ? initialWork.totalBlockingCount > 1
+        ? `after ${initialWork.totalBlockingCount} background tasks`
+        : 'after background task'
+      : initialWork.waitingThreadIds.length > 0 && initialWork.totalBlockingCount <= 1
+        ? 'after prompt reply'
+        : initialWork.totalBlockingCount > 1
+          ? `after ${initialWork.totalBlockingCount} active turns`
+          : 'after current turn';
+    vscode.window.setStatusBarMessage(
+      `$(sync~spin) Queued Codex switch to "${params.targetProfileName}" ${codexWaitHint}...`,
+      4000
+    );
+
+    if (params.origin !== 'cockpit' && typeof vscode.window.showInformationMessage === 'function') {
+      const lead = params.isTestCut
+        ? `Charlier · Autopilot test queued Codex switch to "${params.targetProfileName}" ${codexWaitHint} (simulates <=${this.getFailoverThresholdPct()}% burn). Wait for clean boundary cut or click Cut Now.`
+        : params.isAutoFailover
+          ? `Charlier · Autopilot queued Codex switch to "${params.targetProfileName}"${params.autoFailoverReason ? ` (${params.autoFailoverReason})` : ''} ${codexWaitHint}.`
+          : `Charlier: Queued Codex switch to "${params.targetProfileName}" ${codexWaitHint}.`;
+      Promise.resolve(
+        vscode.window.showInformationMessage(lead, 'Cut Now', 'Cancel')
+      )
+        .then((choice) => {
+          if (choice === 'Cut Now') {
+            return this.handleCutNowCodex();
+          }
+          if (choice === 'Cancel') {
+            return this.handleCancelCodexDrain();
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    }
+
+    this.scheduleCodexDrainReconcile(1500);
+  }
+
+  public async handleCancelCodexDrain(): Promise<void> {
+    if (!this.pendingCodexDrain) return;
+    const name = this.pendingCodexDrain.targetProfileName;
+    this.clearPendingCodexDrain(true);
+    vscode.window.setStatusBarMessage(
+      `$(close) Cancelled queued Codex switch to "${name}".`,
+      2500
+    );
+  }
+
+  public async handleCutNowCodex(): Promise<void> {
+    if (this.disposed) return;
+    if (this.pendingCodexDrain) {
+      await this.executePendingCodexDrain('cut_now');
+      return;
+    }
+    if (this.codexQuotaService.getPendingExternalAuthSync?.()) {
+      await this.codexQuotaService.flushPendingExternalAuthSync('cut_now');
+      this.scheduleUpdate(40, true);
+    }
+  }
+
+  private handleCodexTurnLifecycleEvent(ev: CodexTurnLifecycleEvent): void {
+    if (this.disposed) return;
+    if (
+      (ev.type === 'usage_limit' || ev.type === 'goal_usage_limited') &&
+      ev.threadId &&
+      (Boolean(this.pendingCodexDrain) || this.isFailoverRailArmed('codex'))
+    ) {
+      // Accumulate hard-0% thread IDs immediately when Relay is armed or a drain is active,
+      // even if `failoverInFlight` is busy probing a standby (`10% -> 0%` cliff race).
+      if (this.pendingCodexUsageLimitAt > 0 && Date.now() - this.pendingCodexUsageLimitAt > 30_000) {
+        this.pendingCodexUsageLimitChats.clear();
+        this.pendingCodexUsageLimitGoals.clear();
+      }
+      this.pendingCodexUsageLimitAt = Date.now();
+      if (ev.type === 'goal_usage_limited') {
+        this.pendingCodexUsageLimitGoals.add(ev.threadId);
+      } else {
+        this.pendingCodexUsageLimitChats.add(ev.threadId);
+      }
+    }
+    if (this.pendingCodexDrain) {
+      if (ev.threadId) {
+        this.pendingCodexDrain.drainedThreadIds.add(ev.threadId);
+      }
+      if (ev.type === 'usage_limit' || ev.type === 'goal_usage_limited') {
+        if (ev.threadId) {
+          this.pendingCodexDrain.usageLimitThreadIds.add(ev.threadId);
+          if (ev.type === 'goal_usage_limited') {
+            this.pendingCodexDrain.usageLimitGoalIds.add(ev.threadId);
+          }
+        }
+        if (this.pendingCodexDrain.boundaryTimer) {
+          clearTimeout(this.pendingCodexDrain.boundaryTimer);
+          this.pendingCodexDrain.boundaryTimer = null;
+        }
+        void this.executePendingCodexDrain('usage_limit').catch(() => {});
+        return;
+      }
+      if (ev.type === 'turn_started' || ev.remainingActiveCount > 0) {
+        if (this.pendingCodexDrain.boundaryTimer) {
+          clearTimeout(this.pendingCodexDrain.boundaryTimer);
+          this.pendingCodexDrain.boundaryTimer = null;
+        }
+        return;
+      }
+      if (
+        (ev.type === 'turn_settled' || ev.type === 'process_exited') &&
+        ev.remainingActiveCount === 0
+      ) {
+        if (!this.pendingCodexDrain.boundaryTimer) {
+          const timer = setTimeout(() => {
+            if (this.pendingCodexDrain) {
+              this.pendingCodexDrain.boundaryTimer = null;
+            }
+            void this.executePendingCodexDrain('boundary').catch(() => {});
+          }, 35);
+          (timer as any)?.unref?.();
+          this.pendingCodexDrain.boundaryTimer = timer;
+        }
+      }
+      return;
+    }
+
+    // Even without a prior `<= threshold%` tick (e.g. sudden 12% -> 0% jump), catch hard 0%
+    // `usageLimitExceeded` / Goal `usageLimited` immediately when Codex Autopilot Relay is armed.
+    if (
+      (ev.type === 'usage_limit' || ev.type === 'goal_usage_limited') &&
+      this.isFailoverRailArmed('codex')
+    ) {
+      void this.evaluateAutoFailover('codex', {
+        forceDepletedTrigger: {
+          poolKey: 'codex5h',
+          poolLabel: 'Codex limit',
+          currPct: 0,
+          prevPct: 1
+        },
+        usageLimitThreadId: ev.threadId,
+        isGoalUsageLimited: ev.type === 'goal_usage_limited'
+      }).catch(() => {});
+    }
+  }
+
+  private async executePendingCodexDrain(
+    triggerKind: 'boundary' | 'usage_limit' | 'cut_now',
+    opts?: { skipPreReconcile?: boolean }
+  ): Promise<void> {
+    if (this.disposed) return;
+    const drain = this.pendingCodexDrain;
+    if (!drain) return;
+
+    // On a clean boundary cut, verify live ground truth before tearing down so a brand-new
+    // turn, subagent, or background script started in the debounce window re-defers cleanly.
+    if (triggerKind === 'boundary' && !opts?.skipPreReconcile) {
+      const reconcileFn = (this.codexQuotaService as any).reconcileActiveCodexWorkAsync;
+      if (typeof reconcileFn === 'function') {
+        await reconcileFn.call(this.codexQuotaService, 180).catch(() => null);
+      }
+      if (this.disposed || this.pendingCodexDrain !== drain) return;
+      if (this.getCodexActiveWorkSummary().totalBlockingCount > 0) {
+        if (this.lastFrame) {
+          this.renderFrame(this.lastFrame);
+        }
+        this.scheduleCodexDrainReconcile(1500);
+        return;
+      }
+    }
+
+    this.clearPendingCodexDrain(false);
+
+    const isUsageLimitRecovery = triggerKind === 'usage_limit';
+    const boundaryDrainedThreadIds = Array.from(drain.drainedThreadIds);
+    const usageLimitChatThreadIds = isUsageLimitRecovery
+      ? Array.from(new Set([...drain.usageLimitThreadIds, ...this.pendingCodexUsageLimitChats]))
+      : [];
+    const usageLimitGoalThreadIds = isUsageLimitRecovery
+      ? Array.from(new Set([...drain.usageLimitGoalIds, ...this.pendingCodexUsageLimitGoals]))
+      : [];
+    this.pendingCodexUsageLimitChats.clear();
+    this.pendingCodexUsageLimitGoals.clear();
+
+    if (drain.isAutoFailover) {
+      await this.executeDeferredCodexAutoFailover(drain, {
+        triggerKind,
+        boundaryDrainedThreadIds,
+        usageLimitChatThreadIds,
+        usageLimitGoalThreadIds,
+        isUsageLimitRecovery
+      });
+      return;
+    }
+
+    // Re-check target still exists before switching
+    const targetExists = this.codexVault
+      .listProfiles()
+      .some((p) => p.id === drain.targetProfileId);
+    if (!targetExists) {
+      if (this.lastFrame) this.renderFrame(this.lastFrame);
+      return;
+    }
+
+    await this.handleSwitch(drain.targetProfileId, 'codex', false, {
+      forceImmediate: true,
+      origin: drain.origin,
+      skipCliClaimPrompt: drain.skipCliClaimPrompt,
+      codexTriggerKind: triggerKind,
+      boundaryDrainedThreadIds,
+      usageLimitChatThreadIds,
+      usageLimitGoalThreadIds,
+      isUsageLimitRecovery
+    });
+  }
+
+  private async executeDeferredCodexAutoFailover(
+    drain: NonNullable<UIController['pendingCodexDrain']>,
+    exec: {
+      triggerKind: 'boundary' | 'usage_limit' | 'cut_now';
+      boundaryDrainedThreadIds: string[];
+      usageLimitChatThreadIds: string[];
+      usageLimitGoalThreadIds: string[];
+      isUsageLimitRecovery: boolean;
+    }
+  ): Promise<void> {
+    if (this.disposed || this.switchesInFlight.has('codex') || this.failoverInFlight.has('codex')) {
+      if (!this.disposed && this.lastFrame) {
+        this.renderFrame(this.lastFrame);
+      }
+      return;
+    }
+    const now = Date.now();
+    const ctx = this.resolveFailoverContext('codex');
+    // Abort cleanly if the active profile already changed externally during the turn drain
+    // (e.g. sibling manual switch A -> C, which writes no failover cooldown stamp).
+    if (
+      drain.fromProfileId &&
+      ctx.activeProfile?.id &&
+      ctx.activeProfile.id !== drain.fromProfileId
+    ) {
+      if (this.lastFrame) this.renderFrame(this.lastFrame);
+      return;
+    }
+    const isHardZeroEmergency = Boolean(!drain.isTestCut && exec.isUsageLimitRecovery);
+    if (!drain.isTestCut) {
+      const preRail = this.getFailoverRailSafe('codex');
+      if (!preRail.enabled) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const sameLocalOrigin =
+        !isHardZeroEmergency ||
+        !ctx.activeProfile?.id ||
+        this.lastAutoFailoverFromProfileId.codex === ctx.activeProfile.id;
+      if (sameLocalOrigin && now - this.lastAutoFailoverAt.codex < FAILOVER_COOLDOWN_MS) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const recentStamp = readRecentFailoverStamp('codex');
+      const sameStampOrigin =
+        !isHardZeroEmergency ||
+        !ctx.activeProfile?.id ||
+        !recentStamp?.fromProfileId ||
+        recentStamp.fromProfileId === ctx.activeProfile.id;
+      if (recentStamp && sameStampOrigin && now - recentStamp.completedAt < FAILOVER_COOLDOWN_MS) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+    }
+
+    this.failoverInFlight.add('codex');
+    let lock: FailoverLockPayload | null = null;
+    try {
+      lock = acquireFailoverLock(
+        'codex',
+        {
+          windowId: this.failoverWindowId,
+          fromProfileId: ctx.activeProfile?.id || null
+        },
+        now
+      );
+      if (!lock) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+
+      const claimedIds = this.getClaimedProfileIds('codex');
+      const rail = this.getFailoverRailSafe('codex');
+      if (!drain.isTestCut && !rail.enabled) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const thresholdPct = this.getFailoverThresholdPct();
+      const queue = sanitizeFailoverRailQueue({
+        rawQueue: drain.isTestCut ? [drain.targetProfileId, ...rail.queue] : rail.queue,
+        profiles: ctx.profiles,
+        activeProfileId: ctx.activeProfile?.id || null
+      });
+      let selectedTarget: ProfileMetadata | null = null;
+      for (const candId of queue) {
+        const candidate = this.codexVault.listProfiles().find((p) => p.id === candId);
+        if (!candidate) continue;
+        const elig = isProfileEligibleForFailoverRail({
+          provider: 'codex',
+          activeProfile: ctx.activeProfile,
+          activePlan: ctx.activePlan,
+          activeAuthMode: ctx.activeAuthMode,
+          candidate,
+          claimedProfileIds: claimedIds
+        });
+        if (!elig.eligible) continue;
+        const checkHealth = (prof: ProfileMetadata) =>
+          isStandbyHealthyForFailover({
+            provider: 'codex',
+            candidate: prof,
+            thresholdPct,
+            triggeredPoolKey: null,
+            normalizeCodexMetric: (m, authMode) =>
+              codexMetricForDisplay(healExpiredCodexMetric(m), authMode)
+          });
+        const cachedHealth = checkHealth(candidate);
+        const updatedAt = candidate.cachedQuota?.updatedAt || 0;
+        const isStaleSnapshot = updatedAt <= 0 || now - updatedAt > 90_000;
+        if (cachedHealth === 'depleted' && !isStaleSnapshot) continue;
+        if (!isStaleSnapshot && cachedHealth === 'healthy') {
+          selectedTarget = candidate;
+          break;
+        }
+        // After a >90s turn drain, run a bounded 3.5s pre-flight probe on stale/unknown standbys
+        // so Autopilot never cuts onto a 0% or revoked account.
+        if (typeof this.codexQuotaService.refreshProfileQuota === 'function') {
+          let probeTimer: NodeJS.Timeout | null = null;
+          const probeTimeout = new Promise<null>((resolve) => {
+            probeTimer = setTimeout(() => resolve(null), 3500);
+            (probeTimer as any)?.unref?.();
+          });
+          try {
+            await Promise.race([
+              this.codexQuotaService
+                .refreshProfileQuota(candidate.id, this.codexVault, false)
+                .catch(() => null),
+              probeTimeout
+            ]);
+          } finally {
+            if (probeTimer) clearTimeout(probeTimer);
+          }
+          if (this.disposed) return;
+        }
+        const refreshed =
+          this.codexVault.listProfiles().find((p) => p.id === candidate.id) || candidate;
+        const postElig = isProfileEligibleForFailoverRail({
+          provider: 'codex',
+          activeProfile: ctx.activeProfile,
+          activePlan: ctx.activePlan,
+          activeAuthMode: ctx.activeAuthMode,
+          candidate: refreshed,
+          claimedProfileIds: this.getClaimedProfileIds('codex')
+        });
+        if (!postElig.eligible) continue;
+        const postHealth = checkHealth(refreshed);
+        if (postHealth === 'healthy' || (postHealth === 'unknown' && cachedHealth === 'healthy')) {
+          selectedTarget = refreshed;
+          break;
+        }
+      }
+      if (!selectedTarget) {
+        vscode.window.showWarningMessage(
+          drain.isTestCut
+            ? 'Charlier · Autopilot test could not switch Codex after turn drain: no eligible healthy standby left on the Relay Rail.'
+            : 'Charlier · Autopilot could not switch Codex after turn drain: no eligible healthy successor left on the Relay Rail.'
+        );
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+
+      // Re-verify invariants after any 3.5s pre-flight standby probe so a sibling switch,
+      // rail pause, lock expiry, or freshly started turn during the probe is respected.
+      if (this.disposed || this.switchesInFlight.has('codex')) {
+        return;
+      }
+      if (!isFailoverLockOwned('codex', lock.token)) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const postProbeCtx = this.resolveFailoverContext('codex');
+      if (
+        postProbeCtx.activeProfile?.id === selectedTarget.id ||
+        (ctx.activeProfile?.id &&
+          postProbeCtx.activeProfile?.id &&
+          postProbeCtx.activeProfile.id !== ctx.activeProfile.id)
+      ) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      if (!drain.isTestCut && !this.getFailoverRailSafe('codex').enabled) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const mergedUsageChats = Array.from(
+        new Set([...exec.usageLimitChatThreadIds, ...this.pendingCodexUsageLimitChats])
+      );
+      const mergedUsageGoals = Array.from(
+        new Set([...exec.usageLimitGoalThreadIds, ...this.pendingCodexUsageLimitGoals])
+      );
+      const effectiveUsageLimitRecovery =
+        exec.isUsageLimitRecovery || mergedUsageChats.length > 0 || mergedUsageGoals.length > 0;
+      if (exec.triggerKind === 'boundary' && !effectiveUsageLimitRecovery) {
+        const reconcileFn = (this.codexQuotaService as any).reconcileActiveCodexWorkAsync;
+        if (typeof reconcileFn === 'function') {
+          await reconcileFn.call(this.codexQuotaService, 350).catch(() => null);
+        }
+        if (this.disposed || this.switchesInFlight.has('codex')) {
+          return;
+        }
+        if (this.getCodexActiveWorkSummary().totalBlockingCount > 0) {
+          // A brand-new Codex turn, subagent, or background script started while the 3.5s standby
+          // probe was running; re-queue boundary drain cleanly instead of interrupting fresh work.
+          if (lock) {
+            releaseFailoverLock('codex', lock.token);
+            lock = null;
+          }
+          this.queueCodexDrain({
+            targetProfileId: selectedTarget.id,
+            targetProfileName: selectedTarget.name,
+            isAutoFailover: true,
+            autoFailoverReason: drain.autoFailoverReason,
+            isTestCut: drain.isTestCut,
+            origin: 'autopilot'
+          });
+          return;
+        }
+      }
+      this.pendingCodexUsageLimitChats.clear();
+      this.pendingCodexUsageLimitGoals.clear();
+      this.pendingCodexUsageLimitAt = 0;
+
+      const reason =
+        effectiveUsageLimitRecovery && !drain.isTestCut
+          ? 'Codex limit hit 0%'
+          : drain.autoFailoverReason || 'autopilot relay';
+
+      this.switchesInFlight.add('codex');
+      try {
+        await this.performSwitch(selectedTarget.id, 'codex', false, {
+          isAutoFailover: true,
+          isTestCut: drain.isTestCut,
+          autoFailoverReason: reason,
+          forceImmediate: true,
+          codexTriggerKind: exec.triggerKind,
+          boundaryDrainedThreadIds: exec.boundaryDrainedThreadIds,
+          usageLimitChatThreadIds: mergedUsageChats,
+          usageLimitGoalThreadIds: mergedUsageGoals,
+          isUsageLimitRecovery: effectiveUsageLimitRecovery
+        });
+      } finally {
+        this.switchesInFlight.delete('codex');
+      }
+
+      const completedAt = Date.now();
+      if (!drain.isTestCut) {
+        this.lastAutoFailoverAt.codex = completedAt;
+        this.lastAutoFailoverFromProfileId.codex = ctx.activeProfile?.id || null;
+        try {
+          recordFailoverStamp('codex', {
+            windowId: this.failoverWindowId,
+            pid: process.pid,
+            fromProfileId: ctx.activeProfile?.id || null,
+            toProfileId: selectedTarget.id,
+            reason,
+            completedAt
+          });
+        } catch {}
+      }
+    } finally {
+      if (lock) {
+        releaseFailoverLock('codex', lock.token);
+      }
+      this.failoverInFlight.delete('codex');
+    }
+  }
+
+  private clearPendingAntigravityDrain(repaint = true): void {
+    clearDrainLease('antigravity', this.failoverWindowId);
+    if (!this.pendingAntigravityDrain) return;
+    if (this.pendingAntigravityDrain.pollTimer) {
+      clearTimeout(this.pendingAntigravityDrain.pollTimer);
+      this.pendingAntigravityDrain.pollTimer = null;
+    }
+    this.pendingAntigravityDrain = null;
+    if (repaint && !this.disposed) {
+      if (this.lastFrame) {
+        this.renderFrame(this.lastFrame);
+      } else {
+        this.scheduleUpdate(20, true);
+      }
+    }
+  }
+
+  private writeAntigravityCachedQuotaIfFresher(
+    profile: ProfileMetadata,
+    metrics: CachedQuotaMetric
+  ): boolean {
+    const freshDisk =
+      typeof (this.vault as any).getProfile === 'function'
+        ? this.vault.getProfile(profile.id)
+        : null;
+    const existingUpdatedAt =
+      freshDisk?.cachedQuota?.updatedAt ?? profile.cachedQuota?.updatedAt ?? 0;
+    const incomingUpdatedAt = metrics.updatedAt ?? 0;
+    if (existingUpdatedAt > 0 && incomingUpdatedAt > 0 && incomingUpdatedAt < existingUpdatedAt) {
+      return false;
+    }
+    this.vault.updateProfileCachedQuota(profile.id, metrics);
+    return true;
+  }
+
+  private clearPendingAntigravityExternalSync(repaint = true): void {
+    if (!this.pendingAntigravityExternalSync) return;
+    if (this.pendingAntigravityExternalSync.pollTimer) {
+      clearTimeout(this.pendingAntigravityExternalSync.pollTimer);
+      this.pendingAntigravityExternalSync.pollTimer = null;
+    }
+    this.pendingAntigravityExternalSync = null;
+    if (repaint && !this.disposed) {
+      if (this.lastFrame) {
+        this.renderFrame(this.lastFrame);
+      } else {
+        this.scheduleUpdate(20, true);
+      }
+    }
+  }
+
+  private computeAntigravityBackgroundOnly(inspection: AntigravityCascadeInspection): boolean {
+    return (
+      inspection.blockingCascades.length > 0 &&
+      inspection.blockingCascades.every(
+        (c) =>
+          !c.isWaitingOnUser &&
+          (c.isSubagent || c.isBackgroundTask || !c.isRunning)
+      )
+    );
+  }
+
+  /**
+   * Shared local-daemon hydration, reconnect, respawn, and optimistic MCP-ready auto-resume core
+   * used by regular switches, Autopilot Relay cuts, and sibling-window external auth syncs.
+   * Callers own any disk/keyring writes, failover locks, and user-facing cues/modals; this core
+   * stays strictly local-process scoped so multi-window paths never tangle or cross-contaminate.
+   */
+  private async executeLocalAntigravityHydrationAndResume(params: {
+    targetEmail: string;
+    daemonHint?: { httpPort: number; pid?: number; csrfToken: string };
+    shouldReconnectUi: boolean;
+    restoreCascadeId: string | null;
+    respawnRestoreCascadeId: string | null;
+    shouldAutoResume: boolean;
+    resumeCascades: Array<{
+      cascadeId: string;
+      daemon: { httpPort: number; pid?: number; csrfToken: string };
+      reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+    }>;
+    resumeReason: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+    preSwitchMcpCount: number;
+    isSeqCurrent: () => boolean;
+    isStillValid: () => boolean;
+    onDaemonSynced: () => void;
+    onBeforeMismatchRespawn?: () => void;
+    onMismatchRespawnDone?: (
+      status: 'respawned' | 'not-running' | 'failed' | 'budget-exhausted'
+    ) => void;
+    concurrentTask?: Promise<unknown>;
+  }): Promise<'hydrated' | 'respawned' | 'not-running' | 'failed' | 'budget-exhausted'> {
+    let autoResumeStarted = false;
+    let autoResumeGen = 0;
+    let mismatchRespawnTriggered = false;
+
+    // Optimistic instant auto-resume: `HasAuthToken` completes `syncWithStoredToken()`
+    // synchronously inside `agy` before returning 200 OK. Start `waitForMcpServersReady`
+    // immediately (80ms polling) without blocking on outbound cloud `GetUserStatus` (~1-2.5s)
+    // so the cascade resumes right as the UI finishes repainting. `verifyHydrationInBackground`
+    // remains active as the mismatch-respawn safety net (cancelling stale gen and re-invoking
+    // resume against the fresh local daemon if respawn occurs).
+    const triggerPostReadyAutoResume = (useFreshDaemon: boolean) => {
+      if (!params.shouldAutoResume || params.resumeCascades.length === 0 || autoResumeStarted) {
+        return;
+      }
+      autoResumeStarted = true;
+      const myGen = ++autoResumeGen;
+      void (async () => {
+        if (this.disposed || !params.isStillValid()) return;
+        const freshLocalDaemon =
+          useFreshDaemon &&
+          typeof (this.quotaService as any).resolveLocalWindowDaemonAsync === 'function'
+            ? await (this.quotaService as any).resolveLocalWindowDaemonAsync().catch(() => null)
+            : null;
+        if (this.disposed || myGen !== autoResumeGen || !params.isStillValid()) {
+          return;
+        }
+        const targetDaemons = useFreshDaemon
+          ? freshLocalDaemon
+            ? [freshLocalDaemon]
+            : undefined
+          : params.resumeCascades.map((c) => c.daemon);
+        await this.quotaService.waitForMcpServersReady?.(
+          targetDaemons,
+          8000,
+          params.preSwitchMcpCount
+        );
+        if (this.disposed || myGen !== autoResumeGen || !params.isStillValid()) {
+          return;
+        }
+        for (const entry of params.resumeCascades) {
+          if (myGen !== autoResumeGen || this.disposed || !params.isStillValid()) return;
+          await this.quotaService
+            .resumeAntigravityCascade?.(
+              entry.cascadeId,
+              entry.reason || params.resumeReason,
+              useFreshDaemon ? freshLocalDaemon || undefined : entry.daemon,
+              useFreshDaemon ? { skipIfAlreadyRunning: true } : undefined
+            )
+            .catch(() => {});
+        }
+      })().catch(() => {});
+    };
+
+    const onRespawnReady = () => {
+      params.onDaemonSynced();
+      if (params.shouldAutoResume) {
+        triggerPostReadyAutoResume(true);
+      }
+    };
+
+    const onDaemonMismatch = () => {
+      if (this.disposed || !params.isStillValid()) return;
+      mismatchRespawnTriggered = true;
+      autoResumeGen++;
+      autoResumeStarted = false;
+      params.onBeforeMismatchRespawn?.();
+      if (typeof this.quotaService.respawnActiveDaemon !== 'function') return;
+      this.quotaService
+        .respawnActiveDaemon(onRespawnReady, params.respawnRestoreCascadeId, params.daemonHint)
+        .then((fallbackStatus) => {
+          if (this.disposed || !params.isStillValid()) return;
+          params.onMismatchRespawnDone?.(fallbackStatus);
+        })
+        .catch(() => {});
+    };
+
+    const hydrateFn = (this.quotaService as any).hydrateActiveDaemonInPlace;
+    const hasLocalDaemonResolver =
+      typeof (this.quotaService as any).resolveLocalWindowDaemonAsync === 'function';
+    const hydratePromise: Promise<'hydrated' | 'not-running' | 'needs-respawn'> =
+      typeof hydrateFn === 'function'
+        ? hydrateFn
+            .call(this.quotaService, params.targetEmail, params.onDaemonSynced, {
+              localOnly: hasLocalDaemonResolver ? true : undefined,
+              ...(params.daemonHint ? { daemonHint: params.daemonHint } : {}),
+              reconnect: params.shouldReconnectUi,
+              restoreCascadeId: params.restoreCascadeId,
+              onMismatch: onDaemonMismatch
+            })
+            .catch(() => 'needs-respawn')
+        : Promise.resolve('needs-respawn');
+
+    let hydrateStatus: 'hydrated' | 'not-running' | 'needs-respawn';
+    if (params.concurrentTask) {
+      const [, status] = await Promise.all([params.concurrentTask, hydratePromise]);
+      hydrateStatus = status;
+    } else {
+      hydrateStatus = await hydratePromise;
+    }
+
+    if (hydrateStatus === 'hydrated') {
+      if (
+        params.shouldAutoResume &&
+        !mismatchRespawnTriggered &&
+        !this.disposed &&
+        params.isSeqCurrent()
+      ) {
+        triggerPostReadyAutoResume(false);
+      }
+      return 'hydrated';
+    }
+    if (hydrateStatus === 'not-running') {
+      return 'not-running';
+    }
+    if (
+      !this.disposed &&
+      params.isSeqCurrent() &&
+      typeof this.quotaService.respawnActiveDaemon === 'function'
+    ) {
+      return this.quotaService
+        .respawnActiveDaemon(onRespawnReady, params.respawnRestoreCascadeId, params.daemonHint)
+        .catch(() => 'failed');
+    }
+    return 'failed';
+  }
+
+  public getPendingAntigravityExternalSync(): {
+    targetEmail: string;
+    targetProfileName: string;
+    activeCount: number;
+    hasWaitingPrompt: boolean;
+    hasDaemonTasks: boolean;
+    hasBackgroundOnly: boolean;
+  } | null {
+    if (!this.pendingAntigravityExternalSync) return null;
+    return {
+      targetEmail: this.pendingAntigravityExternalSync.targetEmail,
+      targetProfileName: this.pendingAntigravityExternalSync.targetProfileName,
+      activeCount: this.pendingAntigravityExternalSync.activeCount,
+      hasWaitingPrompt: this.pendingAntigravityExternalSync.hasWaitingPrompt,
+      hasDaemonTasks: this.pendingAntigravityExternalSync.hasDaemonTasks,
+      hasBackgroundOnly: this.pendingAntigravityExternalSync.hasBackgroundOnly
+    };
+  }
+
+  private async inspectOwnAntigravityCascades(): Promise<AntigravityCascadeInspection | null> {
+    const localFn = (this.quotaService as any).inspectLocalAntigravityCascades;
+    if (typeof localFn === 'function') {
+      return localFn.call(this.quotaService).catch(() => null);
+    }
+    if (typeof this.quotaService.inspectAllActiveAntigravityCascades === 'function') {
+      return this.quotaService.inspectAllActiveAntigravityCascades().catch(() => null);
+    }
+    return null;
+  }
+
+  /**
+   * Inspects ALL live `agy --hub` daemons before mutating the global OS Keyring / `~/.gemini/oauth_creds.json`
+   * on `agy >= 1.5.26`. Because every Antigravity webview (`main.js` `focus`/`visibilitychange`) and
+   * background token refresh calls `syncWithStoredToken` against that single shared store, holding
+   * shared credential writes while any sibling window has an active turn, subagent, handoff gap,
+   * waiting prompt, or finite script prevents sibling windows from being canceled on focus/refresh.
+   */
+  private async inspectAntigravityCascadesForSharedKeyringWrite(): Promise<AntigravityCascadeInspection | null> {
+    if (typeof this.quotaService.inspectAllActiveAntigravityCascades === 'function') {
+      return this.quotaService.inspectAllActiveAntigravityCascades().catch(() => null);
+    }
+    return this.inspectOwnAntigravityCascades();
+  }
+
+  private resolveAntigravityCrossWindowCounts(inspection: AntigravityCascadeInspection): {
+    siblingWindowCount: number;
+    hasLocalWork: boolean;
+  } {
+    const siblingWindowCount =
+      typeof inspection.siblingWindowCount === 'number'
+        ? Math.max(0, inspection.siblingWindowCount)
+        : 0;
+    const hasLocalWork =
+      typeof inspection.localBlockingCount === 'number'
+        ? inspection.localBlockingCount > 0
+        : siblingWindowCount === 0
+          ? inspection.blockingCascades.length > 0
+          : inspection.blockingCascades.some((c) => !c.isSiblingDaemon);
+    return { siblingWindowCount, hasLocalWork };
+  }
+
+  private countFiniteBackgroundTasks(
+    inspection: AntigravityCascadeInspection | null | undefined,
+    localOnly = false
+  ): number {
+    if (!inspection || !Array.isArray(inspection.blockingCascades)) return 0;
+    const subagentParentIds = new Set<string>(
+      (inspection.subagentParentCandidates || []).map((p) => p.cascadeId)
+    );
+    for (const c of inspection.blockingCascades) {
+      if (c.isSubagent && c.parentRootCascadeId) {
+        subagentParentIds.add(c.parentRootCascadeId);
+      }
+    }
+    let count = 0;
+    for (const c of inspection.blockingCascades) {
+      if (localOnly && c.isSiblingDaemon) continue;
+      if (c.isFiniteBackgroundTask === true) {
+        count++;
+      } else if (
+        c.isFiniteBackgroundTask !== false &&
+        c.isBackgroundTask &&
+        !c.isSubagent &&
+        !subagentParentIds.has(c.cascadeId)
+      ) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private notifyStoppedFiniteBackgroundTasks(
+    targetProfileName: string,
+    stoppedCount: number,
+    options?: { acrossWindows?: boolean; alsoResumingChat?: boolean }
+  ): void {
+    if (stoppedCount <= 0) return;
+    const taskNoun =
+      stoppedCount > 1
+        ? `${stoppedCount} running background tasks were`
+        : 'A running background task was';
+    const scopeSuffix = options?.acrossWindows ? ' across windows' : '';
+    vscode.window.setStatusBarMessage(
+      options?.alsoResumingChat
+        ? `$(sync) Antigravity switched to "${targetProfileName}" · Chat resuming; background task paused for safety`
+        : `$(sync) Antigravity switched to "${targetProfileName}" · Background task paused for safety`,
+      5500
+    );
+    if (typeof vscode.window.showInformationMessage === 'function') {
+      void Promise.resolve(
+        vscode.window.showInformationMessage(
+          `Charlier: Antigravity switched to "${targetProfileName}"${scopeSuffix}. ${taskNoun} stopped by agy and left paused for safety.`
+        )
+      ).catch(() => {});
+    }
+  }
+
+  private recordAntigravityTrackedCandidates(
+    inspection: AntigravityCascadeInspection,
+    trackedRunning: Map<string, { httpPort: number; pid?: number; csrfToken: string }>,
+    trackedSubagentParents: Map<string, { httpPort: number; pid?: number; csrfToken: string }>,
+    trackedSubagentIds?: Set<string>,
+    localOnly = false
+  ): void {
+    for (const c of inspection.resumeCandidates) {
+      if (localOnly && c.isSiblingDaemon) continue;
+      trackedRunning.set(c.cascadeId, c.daemon);
+    }
+    if (Array.isArray(inspection.subagentParentCandidates)) {
+      for (const p of inspection.subagentParentCandidates) {
+        if (localOnly && p.isSiblingDaemon) continue;
+        trackedSubagentParents.set(p.cascadeId, p.daemon);
+      }
+    }
+    if (trackedSubagentIds) {
+      for (const b of inspection.blockingCascades) {
+        if (localOnly && b.isSiblingDaemon) continue;
+        if (b.isSubagent) {
+          trackedSubagentIds.add(b.cascadeId);
+          if (b.parentRootCascadeId && !trackedRunning.has(b.parentRootCascadeId)) {
+            trackedSubagentParents.set(b.parentRootCascadeId, b.daemon);
+          }
+        }
+      }
+    }
+  }
+
+  private resolveAntigravityOutgoingPlan(
+    fromEmail: string | null | undefined,
+    profiles: readonly ProfileMetadata[]
+  ): string | null {
+    const matchedFrom = fromEmail
+      ? profiles.find((p) => quotaMatchesIdentity(p.email, fromEmail)) || null
+      : null;
+    if (matchedFrom?.planOverride || matchedFrom?.cachedQuota?.plan) {
+      return matchedFrom.planOverride || matchedFrom.cachedQuota?.plan || null;
+    }
+    const cachedSummary = this.quotaService.getCachedSummary?.();
+    if (
+      cachedSummary &&
+      cachedSummary.groups.length > 0 &&
+      (!fromEmail || quotaMatchesIdentity(cachedSummary.email, fromEmail))
+    ) {
+      return cachedSummary.planTier || null;
+    }
+    return null;
+  }
+
+  private getRecentAntigravityAuthWriteMs(nowTs = Date.now()): number {
+    let newest = 0;
+    for (const filePath of [getActiveOAuthCredsPath(), getActiveGoogleAccountsPath()]) {
+      try {
+        const mtime = fs.statSync(filePath).mtimeMs;
+        if (Number.isFinite(mtime) && mtime > newest) {
+          newest = mtime;
+        }
+      } catch {}
+    }
+    return newest > 0 && nowTs - newest <= 15_000 ? newest : 0;
+  }
+
+  private computeCoordinatedSiblingStaggerMs(
+    signalCreatedAt: number,
+    localDaemonPort: number
+  ): number {
+    if (process.env.CHARLIER_DISABLE_SIBLING_STAGGER === '1') {
+      return 0;
+    }
+    const elapsed = Math.max(0, Date.now() - signalCreatedAt);
+    // Deterministic 450..850ms stagger from the origin switch timestamp: de-correlates
+    // sibling hubs' post-boot `antigravity_state.pbtxt` and `loadCodeAssist` writes
+    // while still finishing ~3.5-4s before Google's ~5s `antigravity.authSync` broadcast.
+    const seed = Math.abs(process.pid * 73 + (localDaemonPort || 0));
+    const targetOffsetMs = 450 + (seed % 401);
+    return Math.max(0, targetOffsetMs - elapsed);
+  }
+
+  public handleExternalAntigravityAuthSwitched(): Promise<'synced' | 'deferred' | false> {
+    // Do NOT clear `pendingAntigravityDrain` or `lastObservedFailoverPools.antigravity` here:
+    // routine same-account 1h OAuth refreshes also trigger the credential watcher and must be
+    // treated as a strict no-op inside `syncExternalAntigravityAuthChange`.
+    return this.syncExternalAntigravityAuthChange().catch(() => false);
+  }
+
+  public async syncExternalAntigravityAuthChange(): Promise<'synced' | 'deferred' | false> {
+    const wasAuthGate = this.antigravityPanelOnAuthGate;
+    const entrySeq = this.externalAgySyncSeq;
+    if (this.disposed || this.switchesInFlight.has('antigravity') || this.isAwaitingNewLogin()) {
+      return false;
+    }
+
+    const live =
+      typeof this.vault.getLiveSessionInfoAsync === 'function'
+        ? await this.vault
+            .getLiveSessionInfoAsync()
+            .catch(() => this.vault.getLiveSessionInfo?.() || null)
+        : this.vault.getLiveSessionInfo?.() || null;
+    if (
+      entrySeq !== this.externalAgySyncSeq ||
+      this.disposed ||
+      this.switchesInFlight.has('antigravity') ||
+      this.isAwaitingNewLogin()
+    ) {
+      return false;
+    }
+
+    const nextEmail = live?.email ? live.email.trim().toLowerCase() : null;
+    if (!nextEmail) {
+      // If a sibling window temporarily cleared `oauth_creds.json` for Add Account while THIS
+      // window's local daemon is still authenticated in RAM, preserve `lastHydratedAntigravityEmail`
+      // without setting `antigravityPanelOnAuthGate = true` so cancelling login in the sibling
+      // window and restoring Account A does not force a destructive reconnect here.
+      const resolveFn = (this.quotaService as any).resolveLocalWindowDaemonAsync;
+      const peekFn = (this.quotaService as any).peekDaemonIdentityAsync;
+      if (typeof resolveFn === 'function' && typeof peekFn === 'function') {
+        const localD = await resolveFn.call(this.quotaService).catch(() => null);
+        if (
+          entrySeq !== this.externalAgySyncSeq ||
+          this.disposed ||
+          this.switchesInFlight.has('antigravity') ||
+          this.isAwaitingNewLogin()
+        ) {
+          return false;
+        }
+        if (localD) {
+          const snap = await peekFn.call(this.quotaService, localD).catch(() => null);
+          if (
+            entrySeq !== this.externalAgySyncSeq ||
+            this.disposed ||
+            this.switchesInFlight.has('antigravity') ||
+            this.isAwaitingNewLogin()
+          ) {
+            return false;
+          }
+          const aliveEmail = snap?.email ? String(snap.email).trim().toLowerCase() : null;
+          if (aliveEmail) {
+            this.lastHydratedAntigravityEmail = aliveEmail;
+            if (this.pendingAntigravityExternalSync) {
+              this.externalAgySyncSeq++;
+              this.clearPendingAntigravityExternalSync(true);
+            }
+            return false;
+          }
+        }
+      }
+      this.externalAgySyncSeq++;
+      delete this.lastObservedFailoverPools.antigravity;
+      if (this.pendingAntigravityDrain) {
+        this.clearPendingAntigravityDrain(false);
+      }
+      this.clearPendingAntigravityExternalSync(true);
+      this.lastHydratedAntigravityEmail = null;
+      this.antigravityPanelOnAuthGate = true;
+      return false;
+    }
+
+    if (
+      this.flushingAntigravityExternalSyncEmail &&
+      quotaMatchesIdentity(this.flushingAntigravityExternalSyncEmail, nextEmail)
+    ) {
+      // Already flushing this exact external target email; ignore duplicate watcher burst so
+      // `flushPendingAntigravityExternalSync`'s hydrate + chat restore is not cancelled.
+      return false;
+    }
+
+    const prevEmail =
+      this.pendingAntigravityExternalSync?.fromEmail ??
+      this.lastHydratedAntigravityEmail ??
+      this.lastFrame?.agy.live.email?.trim().toLowerCase() ??
+      null;
+    if (prevEmail && quotaMatchesIdentity(prevEmail, nextEmail) && !wasAuthGate) {
+      // Routine same-account OAuth token refresh or A -> B -> A revert: never reconnect or interrupt
+      // UNLESS a pending external sync was active and `agy`'s own focus probe already flipped
+      // `localDaemon` onto B before the revert (in which case we must re-hydrate back onto A).
+      let daemonDriftedDuringPendingSync = false;
+      const pendingBeforeRevert = this.pendingAntigravityExternalSync;
+      if (
+        pendingBeforeRevert &&
+        typeof (this.quotaService as any).peekDaemonIdentityAsync === 'function'
+      ) {
+        const snap = await (this.quotaService as any)
+          .peekDaemonIdentityAsync(pendingBeforeRevert.localDaemon)
+          .catch(() => null);
+        if (
+          entrySeq !== this.externalAgySyncSeq ||
+          this.pendingAntigravityExternalSync !== pendingBeforeRevert ||
+          this.disposed ||
+          this.switchesInFlight.has('antigravity') ||
+          this.isAwaitingNewLogin()
+        ) {
+          return false;
+        }
+        const curDaemonEmail = snap?.email ? String(snap.email).trim().toLowerCase() : null;
+        if (curDaemonEmail && !quotaMatchesIdentity(curDaemonEmail, nextEmail)) {
+          daemonDriftedDuringPendingSync = true;
+        }
+      }
+      if (!daemonDriftedDuringPendingSync) {
+        if (this.pendingAntigravityExternalSync) {
+          this.externalAgySyncSeq++;
+          this.clearPendingAntigravityExternalSync(true);
+        }
+        return false;
+      }
+    }
+
+    const seq = ++this.externalAgySyncSeq;
+
+    const resolveLocalFn = (this.quotaService as any).resolveLocalWindowDaemonAsync;
+    if (typeof resolveLocalFn !== 'function') {
+      delete this.lastObservedFailoverPools.antigravity;
+      if (this.pendingAntigravityDrain) {
+        this.clearPendingAntigravityDrain(false);
+      }
+      this.antigravityPanelOnAuthGate = false;
+      return false;
+    }
+    const localDaemon = await resolveLocalFn.call(this.quotaService).catch(() => null);
+    if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+      return false;
+    }
+    if (!localDaemon) {
+      delete this.lastObservedFailoverPools.antigravity;
+      if (this.pendingAntigravityDrain) {
+        this.clearPendingAntigravityDrain(false);
+      }
+      this.lastHydratedAntigravityEmail = nextEmail;
+      this.antigravityPanelOnAuthGate = false;
+      this.clearPendingAntigravityExternalSync(true);
+      return false;
+    }
+
+    let effectiveFromEmail = prevEmail;
+    if (!effectiveFromEmail && typeof (this.quotaService as any).peekDaemonIdentityAsync === 'function') {
+      const snap = await (this.quotaService as any)
+        .peekDaemonIdentityAsync(localDaemon)
+        .catch(() => null);
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        return false;
+      }
+      const daemonEmail = snap?.email ? String(snap.email).trim().toLowerCase() : null;
+      if (!wasAuthGate && (!daemonEmail || quotaMatchesIdentity(daemonEmail, nextEmail))) {
+        // Either the local daemon is already on `nextEmail` or it is still cold-booting after a
+        // reload (`daemonEmail === null`): adopt `nextEmail` as baseline instead of reconnecting.
+        this.lastHydratedAntigravityEmail = nextEmail;
+        return false;
+      }
+      effectiveFromEmail = daemonEmail;
+    }
+
+    // Confirmed external identity change (or auth-gate recovery): now safe to drop stale local
+    // drain / Autopilot baseline from the previous account without breaking 1h OAuth refreshes.
+    delete this.lastObservedFailoverPools.antigravity;
+    if (this.pendingAntigravityDrain) {
+      this.clearPendingAntigravityDrain(false);
+    }
+
+    const profiles = this.vault.listProfiles?.() || [];
+    const matchedTarget =
+      profiles.find((p) => quotaMatchesIdentity(p.email, nextEmail)) || null;
+    const outgoingPlan = this.resolveAntigravityOutgoingPlan(effectiveFromEmail, profiles);
+    const targetName = matchedTarget?.name || live?.email || 'new Antigravity account';
+    const targetPlan = matchedTarget?.planOverride || matchedTarget?.cachedQuota?.plan || null;
+    const targetAuthStatus = matchedTarget?.authStatus || live?.authStatus || null;
+    const config = vscode.workspace.getConfiguration('charlier');
+    const useSurgical = config.get<boolean>('antigravitySurgicalReload', true);
+    if (!useSurgical) {
+      this.lastHydratedAntigravityEmail = nextEmail;
+      this.antigravityPanelOnAuthGate = isAntigravityAuthGateStatus(targetAuthStatus);
+      return false;
+    }
+
+    const inspectLocalFn = (this.quotaService as any).inspectLocalAntigravityCascades;
+    const [agyVer, localInspection] = await Promise.all([
+      typeof this.quotaService.detectAgyVersionAsync === 'function'
+        ? this.quotaService
+            .detectAgyVersionAsync()
+            .catch(() => ({ version: null, forcesSessionEpochReload: true }))
+        : Promise.resolve({ version: null, forcesSessionEpochReload: true }),
+      typeof inspectLocalFn === 'function'
+        ? inspectLocalFn.call(this.quotaService, localDaemon).catch(() => null)
+        : Promise.resolve(null)
+    ]);
+    if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+      return false;
+    }
+
+    const confirmedSafeLegacyAgy = Boolean(agyVer.version && !agyVer.forcesSessionEpochReload);
+    const targetOnAuthGate = isAntigravityAuthGateStatus(targetAuthStatus);
+    const prevExternalSync = this.pendingAntigravityExternalSync;
+
+    let cutSignal =
+      !confirmedSafeLegacyAgy && !wasAuthGate && !targetOnAuthGate
+        ? readForeignAntigravityCutSignal(
+            this.failoverWindowId,
+            nextEmail,
+            this.lastConsumedAgyCutSignalId
+          )
+        : null;
+    if (cutSignal && !cutSignal.committed && Date.now() - cutSignal.createdAt <= 5000) {
+      // Origin window wrote the prepared signal and just swapped oauth_creds/keyring; wait
+      // briefly for the atomic `committed: true` update (~1ms away) so sibling windows execute
+      // the coordinated cut in one clean shot without a transient `Syncing -> B` flicker.
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        return false;
+      }
+      cutSignal = readForeignAntigravityCutSignal(
+        this.failoverWindowId,
+        nextEmail,
+        this.lastConsumedAgyCutSignalId
+      );
+    }
+    const activeCoordinatedCut = cutSignal && cutSignal.committed ? cutSignal : null;
+
+    if (activeCoordinatedCut) {
+      const preSnap =
+        typeof (this.quotaService as any).peekDaemonIdentityAsync === 'function'
+          ? await (this.quotaService as any)
+              .peekDaemonIdentityAsync(localDaemon)
+              .catch(() => null)
+          : null;
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        return false;
+      }
+      const preDaemonEmail = preSnap?.email ? String(preSnap.email).trim().toLowerCase() : null;
+      const stoppedFiniteBgTaskCount = Math.max(
+        this.countFiniteBackgroundTasks(localInspection, false),
+        prevExternalSync?.finiteBgTaskCount || 0
+      );
+
+      if (preDaemonEmail && quotaMatchesIdentity(preDaemonEmail, nextEmail)) {
+        // Consume the cut signal only after pre-flush awaits pass the `seq` guard so an aborted
+        // concurrent call never burns the signal ID for the superseding call.
+        this.lastConsumedAgyCutSignalId = activeCoordinatedCut.id;
+        // Rare race where `agy`'s own focus/authSync probe flipped `localDaemon` before the
+        // 45ms watcher fired: rescue via hijack recovery without double-reloading.
+        const nowTs = Date.now();
+        const rescuedTargets = new Map<
+          string,
+          { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason: 'cut_now' | 'subagent_cut' }
+        >();
+        if (prevExternalSync) {
+          for (const [cid, d] of prevExternalSync.trackedRunningCascades.entries()) {
+            rescuedTargets.set(cid, { daemon: d, reason: 'cut_now' });
+          }
+          for (const [pid, d] of prevExternalSync.trackedSubagentParents.entries()) {
+            if (!rescuedTargets.has(pid)) {
+              rescuedTargets.set(pid, { daemon: d, reason: 'subagent_cut' });
+            }
+          }
+        }
+        if (localInspection) {
+          for (const c of localInspection.resumeCandidates) {
+            rescuedTargets.set(c.cascadeId, { daemon: localDaemon, reason: 'cut_now' });
+          }
+          if (Array.isArray(localInspection.subagentParentCandidates)) {
+            for (const p of localInspection.subagentParentCandidates) {
+              if (!rescuedTargets.has(p.cascadeId)) {
+                rescuedTargets.set(p.cascadeId, { daemon: localDaemon, reason: 'subagent_cut' });
+              }
+            }
+          }
+          if (Array.isArray(localInspection.userCanceledEntries)) {
+            for (const c of localInspection.userCanceledEntries) {
+              if (
+                !(
+                  c.lastModifiedMs > 0 &&
+                  c.lastModifiedMs >= activeCoordinatedCut.createdAt - 1000 &&
+                  nowTs - c.lastModifiedMs <= 15_000
+                )
+              ) {
+                continue;
+              }
+              if (c.isSubagent && c.parentRootCascadeId) {
+                if (!rescuedTargets.has(c.parentRootCascadeId)) {
+                  rescuedTargets.set(c.parentRootCascadeId, { daemon: localDaemon, reason: 'subagent_cut' });
+                }
+              } else if (!c.isSubagent && !c.isWaitingOnUser) {
+                rescuedTargets.set(c.cascadeId, { daemon: localDaemon, reason: 'cut_now' });
+              }
+            }
+          }
+        }
+        const hijackList = Array.from(rescuedTargets.entries()).map(([cascadeId, info]) => ({
+          cascadeId,
+          daemon: info.daemon,
+          reason: info.reason
+        }));
+        await this.recoverExternallyHijackedAntigravityWindow({
+          targetEmail: nextEmail,
+          targetProfileName: targetName,
+          fromEmail: effectiveFromEmail,
+          outgoingPlan,
+          targetPlan,
+          targetAuthStatus,
+          localDaemon,
+          resumeTargets: hijackList,
+          skipOpenIfIdle: hijackList.length === 0,
+          stoppedFiniteBgTaskCount
+        });
+        return 'synced';
+      }
+
+      // Coordinated immediate cut across all Antigravity windows: hydrate THIS window's own
+      // local daemon + reconnect + auto-resume running chats/subagents in parallel with the
+      // initiating window so Google's `antigravity.authSync` (~5s later) sees an already-synced
+      // hub (zero-op) instead of blindsiding this window. Finite background scripts and waiting
+      // `/grill-me`/`/plan` prompts are kept cleanly paused for safety.
+      const defaultCutReason: 'usage_limit' | 'cut_now' =
+        activeCoordinatedCut.triggerKind === 'usage_limit' ? 'usage_limit' : 'cut_now';
+      const resumeMap = new Map<
+        string,
+        {
+          daemon: { httpPort: number; pid?: number; csrfToken: string };
+          reason: 'usage_limit' | 'cut_now' | 'subagent_cut';
+        }
+      >();
+      if (localInspection) {
+        for (const c of localInspection.resumeCandidates) {
+          resumeMap.set(c.cascadeId, { daemon: localDaemon, reason: defaultCutReason });
+        }
+        if (Array.isArray(localInspection.subagentParentCandidates)) {
+          for (const p of localInspection.subagentParentCandidates) {
+            if (!resumeMap.has(p.cascadeId)) {
+              resumeMap.set(p.cascadeId, { daemon: localDaemon, reason: 'subagent_cut' });
+            }
+          }
+        }
+        for (const e of localInspection.errorTerminatedRoots) {
+          const tracked =
+            prevExternalSync?.trackedRunningCascades.has(e.cascadeId) ||
+            prevExternalSync?.trackedSubagentParents.has(e.cascadeId);
+          if (
+            tracked ||
+            (e.lastModifiedMs > 0 && e.lastModifiedMs >= activeCoordinatedCut.createdAt - 10_000)
+          ) {
+            resumeMap.set(e.cascadeId, { daemon: localDaemon, reason: 'usage_limit' });
+          }
+        }
+      }
+      const coordinatedResumeTargets = Array.from(resumeMap.entries()).map(([cascadeId, info]) => ({
+        cascadeId,
+        daemon: info.daemon,
+        reason: info.reason
+      }));
+
+      this.lastConsumedAgyCutSignalId = activeCoordinatedCut.id;
+      const flushToken = ++this.flushingAntigravityExternalSyncToken;
+      this.flushingAntigravityExternalSyncEmail = nextEmail;
+      this.clearPendingAntigravityExternalSync(false);
+      this.lastHydratedAntigravityEmail = nextEmail;
+      this.antigravityPanelOnAuthGate = false;
+      try {
+        const agySwitchMode = config.get<AntigravitySwitchMode>('antigravitySwitchMode', 'smart');
+        const agyMidTurnMode = config.get<AntigravityMidTurnBehavior>(
+          'antigravityMidTurnBehavior',
+          'smart'
+        );
+        const shouldReconnectUi = resolveAntigravityReconnectNeeded(
+          agySwitchMode,
+          outgoingPlan,
+          targetPlan,
+          targetAuthStatus,
+          null,
+          false,
+          agyVer.version === null || agyVer.forcesSessionEpochReload
+        );
+        const shouldAutoResume = Boolean(
+          coordinatedResumeTargets.length > 0 &&
+            resolveAntigravityMidTurnAutoContinue(agyMidTurnMode, outgoingPlan, targetPlan)
+        );
+        const restoreCascadeId = coordinatedResumeTargets[0]?.cascadeId || null;
+
+        const [preSwitchMcpCount, capturedWorkspaceCascadeId] = await Promise.all([
+          coordinatedResumeTargets.length > 0 &&
+          typeof this.quotaService.getMcpServerCountSnapshot === 'function'
+            ? this.quotaService.getMcpServerCountSnapshot([localDaemon]).catch(() => 0)
+            : Promise.resolve(0),
+          typeof this.quotaService.getMostRecentWorkspaceCascadeId === 'function'
+            ? this.quotaService.getMostRecentWorkspaceCascadeId(localDaemon).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+        if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+          return false;
+        }
+        if (shouldReconnectUi) {
+          const staggerMs = this.computeCoordinatedSiblingStaggerMs(
+            activeCoordinatedCut.createdAt,
+            localDaemon.httpPort
+          );
+          if (staggerMs > 0) {
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, staggerMs);
+              (t as any)?.unref?.();
+            });
+            if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+              return false;
+            }
+          }
+        }
+        const hydrateFn = (this.quotaService as any).hydrateActiveDaemonInPlace;
+        let hydrateStatus: 'hydrated' | 'respawned' | 'not-running' | 'budget-exhausted' | 'failed' = 'not-running';
+        if (typeof hydrateFn === 'function') {
+          hydrateStatus = await this.executeLocalAntigravityHydrationAndResume({
+            targetEmail: live!.email!,
+            daemonHint: localDaemon,
+            shouldReconnectUi,
+            restoreCascadeId,
+            respawnRestoreCascadeId: restoreCascadeId || capturedWorkspaceCascadeId || null,
+            shouldAutoResume,
+            resumeCascades: coordinatedResumeTargets,
+            resumeReason: defaultCutReason,
+            preSwitchMcpCount,
+            isSeqCurrent: () =>
+              seq === this.externalAgySyncSeq &&
+              !this.disposed &&
+              !this.switchesInFlight.has('antigravity'),
+            isStillValid: () =>
+              seq === this.externalAgySyncSeq &&
+              !this.disposed &&
+              !this.switchesInFlight.has('antigravity'),
+            onDaemonSynced: () => {
+              if (!this.disposed) {
+                this.scheduleUpdate(60, false);
+              }
+            }
+          });
+        }
+        if (seq !== this.externalAgySyncSeq || this.disposed) {
+          return false;
+        }
+        const didSwitchLocalDaemon =
+          hydrateStatus === 'hydrated' || hydrateStatus === 'respawned';
+        if (didSwitchLocalDaemon && stoppedFiniteBgTaskCount > 0) {
+          this.notifyStoppedFiniteBackgroundTasks(targetName, stoppedFiniteBgTaskCount, {
+            acrossWindows: true,
+            alsoResumingChat: shouldAutoResume
+          });
+        } else if (didSwitchLocalDaemon && shouldAutoResume) {
+          vscode.window.setStatusBarMessage(
+            `$(sync) Antigravity synced to "${targetName}" · Resuming chat after MCP ready`,
+            4500
+          );
+        } else if (
+          didSwitchLocalDaemon &&
+          localInspection &&
+          localInspection.blockingCascades.some((c: any) => c.isWaitingOnUser)
+        ) {
+          vscode.window.setStatusBarMessage(
+            `$(sync) Antigravity synced to "${targetName}" · Open prompt left paused`,
+            4000
+          );
+        }
+        this.scheduleUpdate(40, false);
+        return 'synced';
+      } finally {
+        if (flushToken === this.flushingAntigravityExternalSyncToken) {
+          this.flushingAntigravityExternalSyncEmail = null;
+        }
+      }
+    }
+
+    if (
+      !confirmedSafeLegacyAgy &&
+      localInspection &&
+      localInspection.blockingCascades.length > 0
+    ) {
+      // Busy sibling Window B on `agy >= 1.5.26` (no coordinated cut signal): defer local
+      // HasAuthToken + reconnect until THIS window's turn/subagent/prompt settles (or cut +
+      // auto-resume on 0%, Cut Now, or external `agy` focus/authSync hijack).
+      const existing = this.pendingAntigravityExternalSync;
+      const tracked =
+        existing?.trackedRunningCascades ||
+        new Map<string, { httpPort: number; pid?: number; csrfToken: string }>();
+      const trackedParents =
+        existing?.trackedSubagentParents ||
+        new Map<string, { httpPort: number; pid?: number; csrfToken: string }>();
+      const trackedSubs = existing?.trackedSubagentIds || new Set<string>();
+      this.recordAntigravityTrackedCandidates(localInspection, tracked, trackedParents, trackedSubs, false);
+      const activeCount = Math.max(1, localInspection.blockingCascades.length);
+      const hasWaitingPrompt = localInspection.blockingCascades.some((c: any) => c.isWaitingOnUser);
+      const hasDaemonTasks = localInspection.idleDaemonTaskCount > 0;
+      const hasBackgroundOnly = this.computeAntigravityBackgroundOnly(localInspection);
+      const finiteBgTaskCount = this.countFiniteBackgroundTasks(localInspection, false);
+      this.pendingAntigravityExternalSync = {
+        targetEmail: nextEmail,
+        targetProfileId: matchedTarget?.id || null,
+        targetProfileName: targetName,
+        fromEmail: existing?.fromEmail ?? effectiveFromEmail,
+        targetPlan,
+        targetAuthStatus,
+        localDaemon,
+        queuedAt: existing?.queuedAt ?? Date.now(),
+        activeCount,
+        hasWaitingPrompt,
+        hasDaemonTasks,
+        hasBackgroundOnly,
+        finiteBgTaskCount,
+        trackedRunningCascades: tracked,
+        trackedSubagentParents: trackedParents,
+        trackedSubagentIds: trackedSubs,
+        lastFocusAt: existing?.lastFocusAt ?? 0,
+        lastIdentityPeekAt: existing?.lastIdentityPeekAt ?? 0,
+        hijackConfirmUntil: existing?.hijackConfirmUntil ?? null,
+        pollTimer: existing?.pollTimer ?? null,
+        pollInFlight: existing?.pollInFlight ?? false
+      };
+      if (this.lastFrame) {
+        this.renderFrame(this.lastFrame);
+      } else {
+        this.scheduleUpdate(10, true);
+      }
+      this.scheduleAntigravityExternalSyncPoll(1200);
+      return 'deferred';
+    }
+
+    // Idle Window B (or confirmed legacy `agy <= 1.5.25`): check first whether `agy`'s own
+    // webview `focus`/`visibilitychange` probe already flipped `localDaemon` onto `nextEmail`
+    // before the 150ms watcher debounce fired. If so, skip firing a duplicate `HasAuthToken` +
+    // `antigravity.reconnect` (no double iframe reload) and rescue any just-canceled subagent parent.
+    if (
+      !confirmedSafeLegacyAgy &&
+      !wasAuthGate &&
+      typeof (this.quotaService as any).peekDaemonIdentityAsync === 'function'
+    ) {
+      const preSnap = await (this.quotaService as any)
+        .peekDaemonIdentityAsync(localDaemon)
+        .catch(() => null);
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        return false;
+      }
+      const preDaemonEmail = preSnap?.email ? String(preSnap.email).trim().toLowerCase() : null;
+      if (preDaemonEmail && quotaMatchesIdentity(preDaemonEmail, nextEmail)) {
+        const nowTs = Date.now();
+        const rescuedTargets = new Map<
+          string,
+          { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason: 'cut_now' | 'subagent_cut' }
+        >();
+        if (prevExternalSync) {
+          for (const [cid, d] of prevExternalSync.trackedRunningCascades.entries()) {
+            rescuedTargets.set(cid, { daemon: d, reason: 'cut_now' });
+          }
+          for (const [pid, d] of prevExternalSync.trackedSubagentParents.entries()) {
+            if (!rescuedTargets.has(pid)) {
+              rescuedTargets.set(pid, { daemon: d, reason: 'subagent_cut' });
+            }
+          }
+        }
+        if (Array.isArray(localInspection?.userCanceledEntries)) {
+          const recentAuthWriteMs = this.getRecentAntigravityAuthWriteMs(nowTs);
+          for (const c of localInspection!.userCanceledEntries) {
+            const withinSwitchWindow =
+              c.lastModifiedMs > 0 &&
+              (recentAuthWriteMs > 0
+                ? c.lastModifiedMs >= recentAuthWriteMs - 1000 && nowTs - c.lastModifiedMs <= 10_000
+                : nowTs - c.lastModifiedMs <= 4500);
+            if (!withinSwitchWindow) continue;
+            if (c.isSubagent && c.parentRootCascadeId) {
+              if (!rescuedTargets.has(c.parentRootCascadeId)) {
+                rescuedTargets.set(c.parentRootCascadeId, { daemon: localDaemon, reason: 'subagent_cut' });
+              }
+            } else if (!c.isSubagent && !c.isWaitingOnUser) {
+              rescuedTargets.set(c.cascadeId, { daemon: localDaemon, reason: 'cut_now' });
+            }
+          }
+        }
+        const hijackList = Array.from(rescuedTargets.entries()).map(([cascadeId, info]) => ({
+          cascadeId,
+          daemon: info.daemon,
+          reason: info.reason
+        }));
+        await this.recoverExternallyHijackedAntigravityWindow({
+          targetEmail: nextEmail,
+          targetProfileName: targetName,
+          fromEmail: effectiveFromEmail,
+          outgoingPlan,
+          targetPlan,
+          targetAuthStatus,
+          localDaemon,
+          resumeTargets: hijackList,
+          skipOpenIfIdle: hijackList.length === 0,
+          stoppedFiniteBgTaskCount: prevExternalSync?.finiteBgTaskCount || 0
+        });
+        return 'synced';
+      }
+    }
+
+    // Hydrate local daemon only (no sibling fan-out back to Window A). Trust `antigravity.reconnect`'s
+    // own `workspaceState["lastConversationId"]` (`restoreCascadeId: null`) so blank New Chat,
+    // non-project chats, and older open chats stay put.
+    this.clearPendingAntigravityExternalSync(false);
+    this.lastHydratedAntigravityEmail = nextEmail;
+    this.antigravityPanelOnAuthGate = targetOnAuthGate;
+    const agySwitchMode = config.get<AntigravitySwitchMode>('antigravitySwitchMode', 'smart');
+    const shouldReconnectUi = resolveAntigravityReconnectNeeded(
+      agySwitchMode,
+      outgoingPlan,
+      targetPlan,
+      targetAuthStatus,
+      wasAuthGate ? 'revoked' : null,
+      wasAuthGate,
+      agyVer.version === null || agyVer.forcesSessionEpochReload
+    );
+
+    const hydrateFn = (this.quotaService as any).hydrateActiveDaemonInPlace;
+    if (typeof hydrateFn === 'function') {
+      const capturedWorkspaceCascadeId =
+        !targetOnAuthGate &&
+        typeof this.quotaService.getMostRecentWorkspaceCascadeId === 'function'
+          ? await this.quotaService.getMostRecentWorkspaceCascadeId(localDaemon).catch(() => null)
+          : null;
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        return false;
+      }
+      const status = await this.executeLocalAntigravityHydrationAndResume({
+        targetEmail: live!.email!,
+        daemonHint: localDaemon,
+        shouldReconnectUi,
+        restoreCascadeId: null,
+        respawnRestoreCascadeId: !targetOnAuthGate ? capturedWorkspaceCascadeId : null,
+        shouldAutoResume: false,
+        resumeCascades: [],
+        resumeReason: 'cut_now',
+        preSwitchMcpCount: 0,
+        isSeqCurrent: () =>
+          seq === this.externalAgySyncSeq &&
+          !this.disposed &&
+          !this.switchesInFlight.has('antigravity'),
+        isStillValid: () =>
+          seq === this.externalAgySyncSeq &&
+          !this.disposed &&
+          !this.switchesInFlight.has('antigravity'),
+        onDaemonSynced: () => {
+          if (!this.disposed) {
+            this.scheduleUpdate(60, false);
+          }
+        }
+      });
+      if (status === 'hydrated' || status === 'respawned') {
+        return 'synced';
+      }
+      return false;
+    }
+    return 'synced';
+  }
+
+  private scheduleAntigravityExternalSyncPoll(delayMs = 1200): void {
+    if (this.disposed || !this.pendingAntigravityExternalSync) return;
+    if (this.pendingAntigravityExternalSync.pollTimer) {
+      clearTimeout(this.pendingAntigravityExternalSync.pollTimer);
+    }
+    const timer = setTimeout(() => {
+      if (this.pendingAntigravityExternalSync) {
+        this.pendingAntigravityExternalSync.pollTimer = null;
+      }
+      void this.pollAntigravityExternalSyncOnce().catch(() => {});
+    }, delayMs);
+    (timer as any)?.unref?.();
+    this.pendingAntigravityExternalSync.pollTimer = timer;
+  }
+
+  /**
+   * Recovers a busy sibling window after `agy`'s own webview `focus`/`visibilitychange` probe
+   * (`oCb -> hasAuthToken`) or background OAuth refresh (`handleTokenRefreshed`) already flipped
+   * `localDaemon` onto Account B and ran `CancelAllActive` + `window.location.reload()` to `/`.
+   * Avoids firing a duplicate `HasAuthToken`/`antigravity.reconnect`, rescues the open chat via
+   * idempotent `antigravity.openConversation`, waits for MCP ready, and auto-resumes interrupted
+   * running roots and subagent-waiting parents on Account B.
+   */
+  private async recoverExternallyHijackedAntigravityWindow(params: {
+    targetEmail: string;
+    targetProfileName: string;
+    fromEmail: string | null;
+    outgoingPlan: string | null;
+    targetPlan: string | null;
+    targetAuthStatus: string | null;
+    localDaemon: { httpPort: number; pid?: number; csrfToken: string };
+    resumeTargets: Array<{
+      cascadeId: string;
+      daemon: { httpPort: number; pid?: number; csrfToken: string };
+      reason: 'cut_now' | 'subagent_cut';
+    }>;
+    skipOpenIfIdle?: boolean;
+    stoppedFiniteBgTaskCount?: number;
+  }): Promise<void> {
+    if (this.disposed) return;
+    const seq = ++this.externalAgySyncSeq;
+    const flushToken = ++this.flushingAntigravityExternalSyncToken;
+    this.flushingAntigravityExternalSyncEmail = params.targetEmail;
+    this.clearPendingAntigravityExternalSync(false);
+    this.lastHydratedAntigravityEmail = params.targetEmail;
+    const targetOnAuthGate = isAntigravityAuthGateStatus(params.targetAuthStatus);
+    this.antigravityPanelOnAuthGate = targetOnAuthGate;
+    this.quotaService.invalidate();
+    this.scheduleUpdate(20, true);
+
+    try {
+      const config = vscode.workspace.getConfiguration('charlier');
+      const agyMidTurnMode = config.get<AntigravityMidTurnBehavior>(
+        'antigravityMidTurnBehavior',
+        'smart'
+      );
+      const shouldAutoResume = Boolean(
+        params.resumeTargets.length > 0 &&
+          !targetOnAuthGate &&
+          resolveAntigravityMidTurnAutoContinue(
+            agyMidTurnMode,
+            params.outgoingPlan,
+            params.targetPlan
+          )
+      );
+      const restoreCascadeId = !targetOnAuthGate
+        ? params.resumeTargets[0]?.cascadeId ||
+          (!params.skipOpenIfIdle &&
+          typeof this.quotaService.getMostRecentWorkspaceCascadeId === 'function'
+            ? await this.quotaService
+                .getMostRecentWorkspaceCascadeId(params.localDaemon)
+                .catch(() => null)
+            : null)
+        : null;
+      const isRecoveryValid = () =>
+        seq === this.externalAgySyncSeq &&
+        !this.disposed &&
+        !this.switchesInFlight.has('antigravity');
+
+      if (!isRecoveryValid()) return;
+
+      const openTargetConversation = () => {
+        if (!restoreCascadeId || !isRecoveryValid()) return;
+        if (typeof vscode.commands?.executeCommand === 'function') {
+          void Promise.resolve(
+            vscode.commands.executeCommand('antigravity.openConversation', restoreCascadeId)
+          ).then(undefined, () => {});
+        }
+      };
+
+      let earlyOpen: NodeJS.Timeout | null = null;
+      if (restoreCascadeId) {
+        // Rescue Window 1 from `qCb()`'s `/` redirect cleanly: arm an early reopen for fast
+        // reloads (cleared if post-MCP opens first so it never double-fires) and assert again
+        // after MCP reload / ~3s settle for slower iframe reloads.
+        earlyOpen = setTimeout(() => {
+          earlyOpen = null;
+          openTargetConversation();
+        }, 450);
+        (earlyOpen as any)?.unref?.();
+      }
+
+      if (shouldAutoResume) {
+        const preMcpCount =
+          typeof this.quotaService.getMcpServerCountSnapshot === 'function'
+            ? await this.quotaService
+                .getMcpServerCountSnapshot([params.localDaemon])
+                .catch(() => 0)
+            : 0;
+        if (!isRecoveryValid()) {
+          if (earlyOpen) clearTimeout(earlyOpen);
+          return;
+        }
+        await this.quotaService.waitForMcpServersReady?.(
+          [params.localDaemon],
+          8000,
+          preMcpCount
+        );
+        if (!isRecoveryValid()) {
+          if (earlyOpen) clearTimeout(earlyOpen);
+          return;
+        }
+        if (earlyOpen) {
+          clearTimeout(earlyOpen);
+          earlyOpen = null;
+        }
+        openTargetConversation();
+        for (const entry of params.resumeTargets) {
+          if (!isRecoveryValid()) return;
+          await this.quotaService
+            .resumeAntigravityCascade?.(
+              entry.cascadeId,
+              entry.reason,
+              params.localDaemon,
+              { skipIfAlreadyRunning: true }
+            )
+            .catch(() => {});
+        }
+        if (!isRecoveryValid()) return;
+        vscode.window.setStatusBarMessage(
+          `$(sync) Antigravity synced to "${params.targetProfileName}" · Restored and resumed chat`,
+          4500
+        );
+      } else if (restoreCascadeId) {
+        const settleOpen = setTimeout(openTargetConversation, 3000);
+        (settleOpen as any)?.unref?.();
+      }
+      const stoppedBgCount = params.stoppedFiniteBgTaskCount || 0;
+      if (stoppedBgCount > 0 && isRecoveryValid()) {
+        this.notifyStoppedFiniteBackgroundTasks(params.targetProfileName, stoppedBgCount, {
+          acrossWindows: true,
+          alsoResumingChat: shouldAutoResume
+        });
+      }
+      this.scheduleUpdate(60, false);
+    } finally {
+      if (flushToken === this.flushingAntigravityExternalSyncToken) {
+        this.flushingAntigravityExternalSyncEmail = null;
+      }
+    }
+  }
+
+  private async pollAntigravityExternalSyncOnce(): Promise<void> {
+    if (this.disposed || !this.pendingAntigravityExternalSync) return;
+    const pending = this.pendingAntigravityExternalSync;
+    if (pending.pollInFlight) return;
+    pending.pollInFlight = true;
+    try {
+      const inspectLocalFn = (this.quotaService as any).inspectLocalAntigravityCascades;
+      if (typeof inspectLocalFn !== 'function') {
+        await this.flushPendingAntigravityExternalSync('boundary', []);
+        return;
+      }
+      const inspection: AntigravityCascadeInspection | null = await inspectLocalFn
+        .call(this.quotaService, pending.localDaemon)
+        .catch(() => null);
+      if (this.disposed || this.pendingAntigravityExternalSync !== pending) return;
+      if (!inspection) {
+        this.scheduleAntigravityExternalSyncPoll(1500);
+        return;
+      }
+      if (inspection.daemonsQueried === 0) {
+        const refreshedDaemon =
+          typeof (this.quotaService as any).resolveLocalWindowDaemonAsync === 'function'
+            ? await (this.quotaService as any).resolveLocalWindowDaemonAsync().catch(() => null)
+            : null;
+        if (this.disposed || this.pendingAntigravityExternalSync !== pending) return;
+        if (refreshedDaemon) {
+          pending.localDaemon = refreshedDaemon;
+          this.scheduleAntigravityExternalSyncPoll(1500);
+          return;
+        }
+        if (
+          typeof (this.quotaService as any).hasLiveDaemons === 'function' &&
+          (this.quotaService as any).hasLiveDaemons()
+        ) {
+          this.clearPendingAntigravityExternalSync(true);
+          return;
+        }
+        this.scheduleAntigravityExternalSyncPoll(1500);
+        return;
+      }
+
+      this.recordAntigravityTrackedCandidates(
+        inspection,
+        pending.trackedRunningCascades,
+        pending.trackedSubagentParents,
+        pending.trackedSubagentIds,
+        false
+      );
+
+      // Safe read-only identity check (`GetUserStatus`, NEVER `HasAuthToken`) whenever active
+      // work clears, right after window focus, or every 3s so an external `agy` focus-probe or
+      // 1h token-refresh hijack (`CancelAllActive` + reload to `/`) is detected and recovered.
+      const nowMs = Date.now();
+      const shouldPeekIdentity =
+        typeof (this.quotaService as any).peekDaemonIdentityAsync === 'function' &&
+        (inspection.blockingCascades.length === 0 ||
+          (pending.lastFocusAt > 0 && nowMs - pending.lastFocusAt <= 5000) ||
+          nowMs - pending.lastIdentityPeekAt >= 3000 ||
+          pending.hijackConfirmUntil !== null);
+
+      let daemonEmail: string | null = null;
+      let peekedIdentity = false;
+      if (shouldPeekIdentity) {
+        pending.lastIdentityPeekAt = nowMs;
+        const snap = await (this.quotaService as any)
+          .peekDaemonIdentityAsync(pending.localDaemon)
+          .catch(() => null);
+        if (this.disposed || this.pendingAntigravityExternalSync !== pending) return;
+        peekedIdentity = true;
+        daemonEmail = snap?.email ? String(snap.email).trim().toLowerCase() : null;
+      }
+
+      if (daemonEmail && quotaMatchesIdentity(daemonEmail, pending.targetEmail)) {
+        const profiles = this.vault.listProfiles?.() || [];
+        const outgoingPlan = this.resolveAntigravityOutgoingPlan(pending.fromEmail, profiles);
+        const alreadyRunningIds = new Set(inspection.resumeCandidates.map((c) => c.cascadeId));
+        const hijackMap = new Map<
+          string,
+          { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason: 'cut_now' | 'subagent_cut' }
+        >();
+        for (const [cid, d] of pending.trackedRunningCascades.entries()) {
+          if (!alreadyRunningIds.has(cid)) {
+            hijackMap.set(cid, { daemon: d, reason: 'cut_now' });
+          }
+        }
+        for (const [pid, d] of pending.trackedSubagentParents.entries()) {
+          if (!alreadyRunningIds.has(pid) && !hijackMap.has(pid)) {
+            hijackMap.set(pid, { daemon: d, reason: 'subagent_cut' });
+          }
+        }
+        const resumeTargets = Array.from(hijackMap.entries()).map(([cascadeId, info]) => ({
+          cascadeId,
+          daemon: info.daemon,
+          reason: info.reason
+        }));
+        await this.recoverExternallyHijackedAntigravityWindow({
+          targetEmail: pending.targetEmail,
+          targetProfileName: pending.targetProfileName,
+          fromEmail: pending.fromEmail,
+          outgoingPlan,
+          targetPlan: pending.targetPlan,
+          targetAuthStatus: pending.targetAuthStatus,
+          localDaemon: pending.localDaemon,
+          resumeTargets,
+          stoppedFiniteBgTaskCount: pending.finiteBgTaskCount
+        });
+        return;
+      }
+
+      // Prune cascades that finished naturally while other tabs/prompts kept `pending` alive,
+      // retaining only currently active cascades plus any freshly USER_CANCELED or ERROR entries
+      // so a later focus hijack never falsely resumes an already-completed chat.
+      if (inspection.blockingCascades.length > 0) {
+        const liveRunningIds = new Set(inspection.resumeCandidates.map((c) => c.cascadeId));
+        const liveParentIds = new Set<string>(
+          (inspection.subagentParentCandidates || []).map((p) => p.cascadeId)
+        );
+        const liveSubagentIds = new Set<string>();
+        for (const b of inspection.blockingCascades) {
+          if (b.isSubagent) {
+            liveSubagentIds.add(b.cascadeId);
+            if (b.parentRootCascadeId) liveParentIds.add(b.parentRootCascadeId);
+          }
+        }
+        const keepTerminatedIds = new Set<string>();
+        for (const e of inspection.errorTerminatedRoots) {
+          keepTerminatedIds.add(e.cascadeId);
+        }
+        if (Array.isArray(inspection.userCanceledEntries)) {
+          for (const u of inspection.userCanceledEntries) {
+            keepTerminatedIds.add(u.cascadeId);
+            if (u.parentRootCascadeId) keepTerminatedIds.add(u.parentRootCascadeId);
+          }
+        }
+        for (const cid of Array.from(pending.trackedRunningCascades.keys())) {
+          if (!liveRunningIds.has(cid) && !keepTerminatedIds.has(cid)) {
+            pending.trackedRunningCascades.delete(cid);
+          }
+        }
+        for (const pid of Array.from(pending.trackedSubagentParents.keys())) {
+          if (!liveParentIds.has(pid) && !keepTerminatedIds.has(pid)) {
+            pending.trackedSubagentParents.delete(pid);
+          }
+        }
+        for (const sid of Array.from(pending.trackedSubagentIds)) {
+          if (!liveSubagentIds.has(sid) && !keepTerminatedIds.has(sid)) {
+            pending.trackedSubagentIds.delete(sid);
+          }
+        }
+      }
+
+      const errorStoppedTracked = inspection.errorTerminatedRoots
+        .filter(
+          (e) =>
+            pending.trackedRunningCascades.has(e.cascadeId) ||
+            pending.trackedSubagentParents.has(e.cascadeId) ||
+            (e.lastModifiedMs > 0 && e.lastModifiedMs >= pending.queuedAt - 2000)
+        )
+        .map((e) => ({ cascadeId: e.cascadeId, daemon: e.daemon }));
+      const onlyWaitingPromptsRemain =
+        inspection.blockingCascades.length > 0 &&
+        inspection.blockingCascades.every((c) => c.isWaitingOnUser);
+
+      if (inspection.blockingCascades.length === 0) {
+        // If `CancelAllActive` just killed a tracked cascade or subagent while `GetUserStatus`
+        // (`loadCodeAssist`) is temporarily `null` mid-refresh, wait up to 3s polling every 350ms
+        // so we accurately distinguish an `agy` focus-probe hijack (`daemonEmail === targetEmail`)
+        // from a genuine manual user Stop (`daemonEmail === fromEmail`).
+        const hasRecentTrackedUserCancel =
+          Array.isArray(inspection.userCanceledEntries) &&
+          inspection.userCanceledEntries.some(
+            (e) =>
+              (pending.trackedRunningCascades.has(e.cascadeId) ||
+                pending.trackedSubagentParents.has(e.cascadeId) ||
+                pending.trackedSubagentIds.has(e.cascadeId)) &&
+              (!e.lastModifiedMs || e.lastModifiedMs >= pending.queuedAt - 2500)
+          );
+        if (peekedIdentity && daemonEmail === null && hasRecentTrackedUserCancel) {
+          if (pending.hijackConfirmUntil === null) {
+            pending.hijackConfirmUntil = nowMs + 3000;
+          }
+          if (nowMs < pending.hijackConfirmUntil) {
+            this.scheduleAntigravityExternalSyncPoll(350);
+            return;
+          }
+        }
+        pending.hijackConfirmUntil = null;
+
+        if (errorStoppedTracked.length > 0) {
+          await this.flushPendingAntigravityExternalSync('usage_limit', errorStoppedTracked);
+          return;
+        }
+        await this.flushPendingAntigravityExternalSync('boundary', []);
+        return;
+      }
+
+      pending.hijackConfirmUntil = null;
+
+      if (errorStoppedTracked.length > 0 && onlyWaitingPromptsRemain) {
+        await this.flushPendingAntigravityExternalSync('usage_limit', errorStoppedTracked);
+        return;
+      }
+
+      const nextCount = inspection.blockingCascades.length;
+      const nextWaiting = inspection.blockingCascades.some((c) => c.isWaitingOnUser);
+      const nextDaemonTasks = inspection.idleDaemonTaskCount > 0;
+      const nextBackgroundOnly = this.computeAntigravityBackgroundOnly(inspection);
+      pending.finiteBgTaskCount = this.countFiniteBackgroundTasks(inspection, false);
+      if (
+        pending.activeCount !== nextCount ||
+        pending.hasWaitingPrompt !== nextWaiting ||
+        pending.hasDaemonTasks !== nextDaemonTasks ||
+        pending.hasBackgroundOnly !== nextBackgroundOnly
+      ) {
+        pending.activeCount = nextCount;
+        pending.hasWaitingPrompt = nextWaiting;
+        pending.hasDaemonTasks = nextDaemonTasks;
+        pending.hasBackgroundOnly = nextBackgroundOnly;
+        if (this.lastFrame) {
+          this.renderFrame(this.lastFrame);
+        }
+      }
+      this.scheduleAntigravityExternalSyncPoll(1200);
+    } finally {
+      if (this.pendingAntigravityExternalSync === pending) {
+        pending.pollInFlight = false;
+      }
+    }
+  }
+
+  public async flushPendingAntigravityExternalSync(
+    triggerKind: 'boundary' | 'usage_limit' | 'cut_now',
+    resumeCascades: Array<{
+      cascadeId: string;
+      daemon: { httpPort: number; pid?: number; csrfToken: string };
+      reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+    }>
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    const pending = this.pendingAntigravityExternalSync;
+    if (!pending) return false;
+    if (this.switchesInFlight.has('antigravity')) {
+      this.scheduleAntigravityExternalSyncPoll(800);
+      return false;
+    }
+    const seq = ++this.externalAgySyncSeq;
+    const flushToken = ++this.flushingAntigravityExternalSyncToken;
+    this.flushingAntigravityExternalSyncEmail = pending.targetEmail;
+    // Clear silently before hydrating so Window B transitions straight from pinned Account A +
+    // `Syncing -> B` to Account B in a single repaint with zero intermediate flicker.
+    this.clearPendingAntigravityExternalSync(false);
+
+    try {
+      // Re-read current disk/keyring auth so if Window A switched again (or flipped back), we honor the latest.
+      const live =
+        typeof this.vault.getLiveSessionInfoAsync === 'function'
+          ? await this.vault
+              .getLiveSessionInfoAsync()
+              .catch(() => this.vault.getLiveSessionInfo?.() || null)
+          : this.vault.getLiveSessionInfo?.() || null;
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        if (!this.disposed && this.lastFrame) this.renderFrame(this.lastFrame);
+        return false;
+      }
+      const nextEmail = live?.email ? live.email.trim().toLowerCase() : null;
+      if (!nextEmail) {
+        this.lastHydratedAntigravityEmail = null;
+        this.antigravityPanelOnAuthGate = true;
+        this.scheduleUpdate(20, true);
+        return false;
+      }
+      this.flushingAntigravityExternalSyncEmail = nextEmail;
+      if (pending.fromEmail && quotaMatchesIdentity(pending.fromEmail, nextEmail)) {
+        this.lastHydratedAntigravityEmail = nextEmail;
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return false;
+      }
+
+      const profiles = this.vault.listProfiles?.() || [];
+      const matchedTarget =
+        profiles.find((p) => quotaMatchesIdentity(p.email, nextEmail)) || null;
+      const outgoingPlan = this.resolveAntigravityOutgoingPlan(pending.fromEmail, profiles);
+      const targetPlan =
+        matchedTarget?.planOverride || matchedTarget?.cachedQuota?.plan || pending.targetPlan;
+      const targetAuthStatus =
+        matchedTarget?.authStatus || live?.authStatus || pending.targetAuthStatus;
+      const targetOnAuthGate = isAntigravityAuthGateStatus(targetAuthStatus);
+      const config = vscode.workspace.getConfiguration('charlier');
+      const agySwitchMode = config.get<AntigravitySwitchMode>('antigravitySwitchMode', 'smart');
+      const agyMidTurnMode = config.get<AntigravityMidTurnBehavior>(
+        'antigravityMidTurnBehavior',
+        'smart'
+      );
+
+      const inspectLocalFn = (this.quotaService as any).inspectLocalAntigravityCascades;
+      const [agyVer, preSwitchMcpCount, capturedWorkspaceCascadeId, preFlushInspection] =
+        await Promise.all([
+          typeof this.quotaService.detectAgyVersionAsync === 'function'
+            ? this.quotaService
+                .detectAgyVersionAsync()
+                .catch(() => ({ version: null, forcesSessionEpochReload: true }))
+            : Promise.resolve({ version: null, forcesSessionEpochReload: true }),
+          resumeCascades.length > 0 &&
+          typeof this.quotaService.getMcpServerCountSnapshot === 'function'
+            ? this.quotaService
+                .getMcpServerCountSnapshot([pending.localDaemon])
+                .catch(() => 0)
+            : Promise.resolve(0),
+          !targetOnAuthGate &&
+          typeof this.quotaService.getMostRecentWorkspaceCascadeId === 'function'
+            ? this.quotaService.getMostRecentWorkspaceCascadeId(pending.localDaemon).catch(() => null)
+            : Promise.resolve(null),
+          triggerKind === 'boundary' && typeof inspectLocalFn === 'function'
+            ? inspectLocalFn.call(this.quotaService, pending.localDaemon).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+      if (seq !== this.externalAgySyncSeq || this.disposed || this.switchesInFlight.has('antigravity')) {
+        return false;
+      }
+
+      // Live ground-truth guard on boundary flush: if a brand-new turn, subagent, or finite
+      // background script started while awaiting auth/version checks, re-defer cleanly.
+      if (
+        triggerKind === 'boundary' &&
+        preFlushInspection &&
+        preFlushInspection.blockingCascades.length > 0
+      ) {
+        this.recordAntigravityTrackedCandidates(
+          preFlushInspection,
+          pending.trackedRunningCascades,
+          pending.trackedSubagentParents,
+          pending.trackedSubagentIds,
+          false
+        );
+        this.pendingAntigravityExternalSync = {
+          ...pending,
+          targetEmail: nextEmail,
+          targetProfileId: matchedTarget?.id || pending.targetProfileId,
+          targetProfileName: matchedTarget?.name || live?.email || pending.targetProfileName,
+          targetPlan,
+          targetAuthStatus,
+          activeCount: Math.max(1, preFlushInspection.blockingCascades.length),
+          hasWaitingPrompt: preFlushInspection.blockingCascades.some((c: any) => c.isWaitingOnUser),
+          hasDaemonTasks: preFlushInspection.idleDaemonTaskCount > 0,
+          hasBackgroundOnly: this.computeAntigravityBackgroundOnly(preFlushInspection),
+          finiteBgTaskCount: this.countFiniteBackgroundTasks(preFlushInspection, false),
+          hijackConfirmUntil: null,
+          pollTimer: null,
+          pollInFlight: false
+        };
+        if (this.lastFrame) {
+          this.renderFrame(this.lastFrame);
+        }
+        this.scheduleAntigravityExternalSyncPoll(1200);
+        return false;
+      }
+
+      const shouldReconnectUi = resolveAntigravityReconnectNeeded(
+        agySwitchMode,
+        outgoingPlan,
+        targetPlan,
+        targetAuthStatus,
+        null,
+        false,
+        agyVer.version === null || agyVer.forcesSessionEpochReload
+      );
+      // Only force openConversation when explicitly resuming a running/0% cascade; on boundary
+      // drains trust `antigravity.reconnect`'s own `workspaceState["lastConversationId"]`.
+      const restoreCascadeId = !targetOnAuthGate
+        ? resumeCascades[0]?.cascadeId || null
+        : null;
+      const respawnRestoreCascadeId = !targetOnAuthGate
+        ? restoreCascadeId || capturedWorkspaceCascadeId || null
+        : null;
+      const shouldAutoResume = Boolean(
+        triggerKind !== 'boundary' &&
+          resumeCascades.length > 0 &&
+          !targetOnAuthGate &&
+          resolveAntigravityMidTurnAutoContinue(agyMidTurnMode, outgoingPlan, targetPlan)
+      );
+      this.lastHydratedAntigravityEmail = nextEmail;
+      this.antigravityPanelOnAuthGate = targetOnAuthGate;
+
+      const hydrateFn = (this.quotaService as any).hydrateActiveDaemonInPlace;
+      let hydrateStatus: 'hydrated' | 'respawned' | 'not-running' | 'budget-exhausted' | 'failed' = 'not-running';
+      if (typeof hydrateFn === 'function') {
+        hydrateStatus = await this.executeLocalAntigravityHydrationAndResume({
+          targetEmail: live!.email!,
+          daemonHint: pending.localDaemon,
+          shouldReconnectUi,
+          restoreCascadeId,
+          respawnRestoreCascadeId,
+          shouldAutoResume,
+          resumeCascades,
+          resumeReason: triggerKind === 'usage_limit' ? 'usage_limit' : 'cut_now',
+          preSwitchMcpCount,
+          isSeqCurrent: () =>
+            seq === this.externalAgySyncSeq &&
+            !this.disposed &&
+            !this.switchesInFlight.has('antigravity'),
+          isStillValid: () =>
+            seq === this.externalAgySyncSeq &&
+            !this.disposed &&
+            !this.switchesInFlight.has('antigravity'),
+          onDaemonSynced: () => {
+            if (!this.disposed) {
+              this.scheduleUpdate(60, false);
+            }
+          }
+        });
+      }
+      if (
+        triggerKind !== 'boundary' &&
+        pending.finiteBgTaskCount > 0 &&
+        (hydrateStatus === 'hydrated' || hydrateStatus === 'respawned') &&
+        seq === this.externalAgySyncSeq &&
+        !this.disposed
+      ) {
+        this.notifyStoppedFiniteBackgroundTasks(
+          matchedTarget?.name || live?.email || pending.targetProfileName,
+          pending.finiteBgTaskCount,
+          { acrossWindows: true, alsoResumingChat: shouldAutoResume }
+        );
+      }
+      this.scheduleUpdate(40, false);
+      return true;
+    } finally {
+      if (flushToken === this.flushingAntigravityExternalSyncToken) {
+        this.flushingAntigravityExternalSyncEmail = null;
+      }
+    }
+  }
+
+  public getPendingAntigravityDrain(): {
+    targetProfileId: string;
+    targetProfileName: string;
+    isAutoFailover: boolean;
+    activeCount: number;
+    hasWaitingPrompt: boolean;
+    hasDaemonTasks: boolean;
+    hasBackgroundOnly: boolean;
+    siblingWindowCount: number;
+    hasLocalWork: boolean;
+  } | null {
+    if (!this.pendingAntigravityDrain) return null;
+    return {
+      targetProfileId: this.pendingAntigravityDrain.targetProfileId,
+      targetProfileName: this.pendingAntigravityDrain.targetProfileName,
+      isAutoFailover: this.pendingAntigravityDrain.isAutoFailover,
+      activeCount: this.pendingAntigravityDrain.activeCount,
+      hasWaitingPrompt: this.pendingAntigravityDrain.hasWaitingPrompt,
+      hasDaemonTasks: this.pendingAntigravityDrain.hasDaemonTasks,
+      hasBackgroundOnly: this.pendingAntigravityDrain.hasBackgroundOnly,
+      siblingWindowCount: this.pendingAntigravityDrain.siblingWindowCount,
+      hasLocalWork: this.pendingAntigravityDrain.hasLocalWork
+    };
+  }
+
+  private scheduleAntigravityDrainPoll(delayMs = 1200): void {
+    if (this.disposed || !this.pendingAntigravityDrain) return;
+    if (this.pendingAntigravityDrain.pollTimer) {
+      clearTimeout(this.pendingAntigravityDrain.pollTimer);
+    }
+    const timer = setTimeout(() => {
+      if (this.pendingAntigravityDrain) {
+        this.pendingAntigravityDrain.pollTimer = null;
+      }
+      void this.pollAntigravityDrainOnce().catch(() => {});
+    }, delayMs);
+    (timer as any)?.unref?.();
+    this.pendingAntigravityDrain.pollTimer = timer;
+  }
+
+  private queueAntigravityDrain(
+    params: {
+      targetProfileId: string;
+      targetProfileName: string;
+      isAutoFailover: boolean;
+      autoFailoverReason?: string;
+      triggeredPoolKey?: string | null;
+      isTestCut?: boolean;
+      origin: 'cockpit' | 'external' | 'autopilot';
+      skipCliClaimPrompt?: boolean;
+    },
+    inspection: AntigravityCascadeInspection
+  ): void {
+    const activeCount = Math.max(1, inspection.blockingCascades.length);
+    const hasWaitingPrompt = inspection.blockingCascades.some((c) => c.isWaitingOnUser);
+    const hasDaemonTasks = inspection.idleDaemonTaskCount > 0;
+    const hasBackgroundOnly = this.computeAntigravityBackgroundOnly(inspection);
+    const { siblingWindowCount, hasLocalWork } = this.resolveAntigravityCrossWindowCounts(inspection);
+    const agyDrainCtx = this.resolveFailoverContext('antigravity');
+    const currentFromProfileId = agyDrainCtx.activeProfile?.id || null;
+    const existing = this.pendingAntigravityDrain;
+    if (existing) {
+      const sameTarget = existing.targetProfileId === params.targetProfileId;
+      existing.targetProfileId = params.targetProfileId;
+      existing.targetProfileName = params.targetProfileName;
+      existing.fromProfileId = existing.fromProfileId ?? currentFromProfileId;
+      existing.isAutoFailover = params.isAutoFailover;
+      existing.autoFailoverReason = params.autoFailoverReason;
+      existing.triggeredPoolKey = params.triggeredPoolKey ?? existing.triggeredPoolKey ?? null;
+      existing.isTestCut = params.isTestCut;
+      existing.origin = params.origin;
+      existing.activeCount = activeCount;
+      existing.hasWaitingPrompt = hasWaitingPrompt;
+      existing.hasDaemonTasks = hasDaemonTasks;
+      existing.hasBackgroundOnly = hasBackgroundOnly;
+      existing.siblingWindowCount = siblingWindowCount;
+      existing.hasLocalWork = hasLocalWork;
+      existing.skipCliClaimPrompt = sameTarget
+        ? Boolean(params.skipCliClaimPrompt || existing.skipCliClaimPrompt)
+        : Boolean(params.skipCliClaimPrompt);
+      this.recordAntigravityTrackedCandidates(
+        inspection,
+        existing.trackedRunningCascades,
+        existing.trackedSubagentParents,
+        undefined,
+        true
+      );
+    } else {
+      const tracked = new Map<string, { httpPort: number; pid?: number; csrfToken: string }>();
+      const trackedParents = new Map<string, { httpPort: number; pid?: number; csrfToken: string }>();
+      this.recordAntigravityTrackedCandidates(inspection, tracked, trackedParents, undefined, true);
+      this.pendingAntigravityDrain = {
+        targetProfileId: params.targetProfileId,
+        targetProfileName: params.targetProfileName,
+        fromProfileId: currentFromProfileId,
+        isAutoFailover: params.isAutoFailover,
+        autoFailoverReason: params.autoFailoverReason,
+        triggeredPoolKey: params.triggeredPoolKey ?? null,
+        isTestCut: params.isTestCut,
+        origin: params.origin,
+        queuedAt: Date.now(),
+        activeCount,
+        hasWaitingPrompt,
+        hasDaemonTasks,
+        hasBackgroundOnly,
+        siblingWindowCount,
+        hasLocalWork,
+        trackedRunningCascades: tracked,
+        trackedSubagentParents: trackedParents,
+        pollTimer: null,
+        pollInFlight: false,
+        skipCliClaimPrompt: params.skipCliClaimPrompt
+      };
+    }
+
+    if (params.isAutoFailover && !params.isTestCut) {
+      writeDrainLease('antigravity', {
+        windowId: this.failoverWindowId,
+        pid: process.pid,
+        fromProfileId: currentFromProfileId,
+        toProfileId: params.targetProfileId,
+        leasedAt: Date.now()
+      });
+    } else {
+      clearDrainLease('antigravity', this.failoverWindowId);
+    }
+
+    if (this.lastFrame) {
+      this.renderFrame(this.lastFrame);
+    } else {
+      this.scheduleUpdate(10, true);
+    }
+
+    const waitHint =
+      siblingWindowCount > 0
+        ? hasLocalWork
+          ? `after active work across ${1 + siblingWindowCount} windows`
+          : siblingWindowCount > 1
+            ? `after ${siblingWindowCount} other windows finish`
+            : hasBackgroundOnly
+              ? 'after subagent/task in another window'
+              : hasWaitingPrompt && activeCount === 1
+                ? 'after prompt in another window'
+                : 'after another window finishes'
+        : hasBackgroundOnly
+          ? activeCount > 1
+            ? `after ${activeCount} background tasks`
+            : 'after background task'
+          : hasWaitingPrompt && activeCount === 1
+            ? 'after prompt reply'
+            : activeCount > 1
+              ? `after ${activeCount} active turns`
+              : 'after current turn';
+    const cutBtnLabel = siblingWindowCount > 0 ? 'Cut All Now' : 'Cut Now';
+    vscode.window.setStatusBarMessage(
+      `$(sync~spin) Queued Antigravity switch to "${params.targetProfileName}" ${waitHint}...`,
+      4000
+    );
+
+    if (params.origin !== 'cockpit' && typeof vscode.window.showInformationMessage === 'function') {
+      const daemonNote = hasDaemonTasks ? ' (idle background tasks will reset on switch)' : '';
+      const lead = params.isTestCut
+        ? `Charlier · Autopilot test queued Antigravity switch to "${params.targetProfileName}" ${waitHint} (simulates <=${this.getFailoverThresholdPct()}% burn). Wait for clean boundary cut or click ${cutBtnLabel}.${daemonNote}`
+        : params.isAutoFailover
+          ? `Charlier · Autopilot queued Antigravity switch to "${params.targetProfileName}"${params.autoFailoverReason ? ` (${params.autoFailoverReason})` : ''} ${waitHint}.${daemonNote}`
+          : siblingWindowCount > 0
+            ? `Charlier: Queued Antigravity switch to "${params.targetProfileName}" ${waitHint} so active work stays untouched. Click Cut All Now to switch and reload all ${1 + siblingWindowCount} Antigravity windows immediately (chats and subagents auto-resume; running background scripts pause).${daemonNote}`
+            : `Charlier: Queued Antigravity switch to "${params.targetProfileName}" ${waitHint} so running chats, subagents, and MCP servers stay safe.${daemonNote}`;
+      Promise.resolve(
+        vscode.window.showInformationMessage(lead, cutBtnLabel, 'Cancel')
+      )
+        .then((choice) => {
+          if (choice === cutBtnLabel || choice === 'Cut Now') {
+            return this.handleCutNowAntigravity();
+          }
+          if (choice === 'Cancel') {
+            return this.handleCancelAntigravityDrain();
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    }
+
+    this.scheduleAntigravityDrainPoll(1200);
+  }
+
+  public async handleCancelAntigravityDrain(): Promise<void> {
+    if (!this.pendingAntigravityDrain) return;
+    const name = this.pendingAntigravityDrain.targetProfileName;
+    this.clearPendingAntigravityDrain(true);
+    vscode.window.setStatusBarMessage(
+      `$(close) Cancelled queued Antigravity switch to "${name}".`,
+      2500
+    );
+  }
+
+  public async handleCutNowAntigravity(): Promise<void> {
+    if (this.disposed) return;
+    const drain = this.pendingAntigravityDrain;
+    if (!drain) {
+      const extSync = this.pendingAntigravityExternalSync;
+      if (!extSync) return;
+      const inspectLocalFn = (this.quotaService as any).inspectLocalAntigravityCascades;
+      const peekFn = (this.quotaService as any).peekDaemonIdentityAsync;
+      const [localInspection, daemonSnap]: [AntigravityCascadeInspection | null, { email?: string | null } | null] =
+        await Promise.all([
+          typeof inspectLocalFn === 'function'
+            ? inspectLocalFn.call(this.quotaService, extSync.localDaemon).catch(() => null)
+            : Promise.resolve(null),
+          typeof peekFn === 'function'
+            ? peekFn.call(this.quotaService, extSync.localDaemon).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+      if (this.disposed || this.pendingAntigravityExternalSync !== extSync) return;
+
+      const curDaemonEmail = daemonSnap?.email ? String(daemonSnap.email).trim().toLowerCase() : null;
+      if (curDaemonEmail && quotaMatchesIdentity(curDaemonEmail, extSync.targetEmail)) {
+        // `agy`'s own focus probe already flipped `localDaemon` onto `targetEmail` just before
+        // Cut Now was clicked: route through hijack recovery so we restore + resume tracked chats
+        // without firing a duplicate `HasAuthToken` + `antigravity.reconnect`.
+        const profiles = this.vault.listProfiles?.() || [];
+        const outgoingPlan = this.resolveAntigravityOutgoingPlan(extSync.fromEmail, profiles);
+        const alreadyRunning = new Set((localInspection?.resumeCandidates || []).map((c) => c.cascadeId));
+        const hijackMap = new Map<
+          string,
+          { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason: 'cut_now' | 'subagent_cut' }
+        >();
+        for (const [cid, d] of extSync.trackedRunningCascades.entries()) {
+          if (!alreadyRunning.has(cid)) hijackMap.set(cid, { daemon: d, reason: 'cut_now' });
+        }
+        for (const [pid, d] of extSync.trackedSubagentParents.entries()) {
+          if (!alreadyRunning.has(pid) && !hijackMap.has(pid)) {
+            hijackMap.set(pid, { daemon: d, reason: 'subagent_cut' });
+          }
+        }
+        await this.recoverExternallyHijackedAntigravityWindow({
+          targetEmail: extSync.targetEmail,
+          targetProfileName: extSync.targetProfileName,
+          fromEmail: extSync.fromEmail,
+          outgoingPlan,
+          targetPlan: extSync.targetPlan,
+          targetAuthStatus: extSync.targetAuthStatus,
+          localDaemon: extSync.localDaemon,
+          resumeTargets: Array.from(hijackMap.entries()).map(([cascadeId, info]) => ({
+            cascadeId,
+            daemon: info.daemon,
+            reason: info.reason
+          })),
+          stoppedFiniteBgTaskCount: extSync.finiteBgTaskCount
+        });
+        return;
+      }
+
+      const resumeMap = new Map<
+        string,
+        { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason?: 'usage_limit' | 'cut_now' | 'subagent_cut' }
+      >();
+      if (localInspection) {
+        for (const c of localInspection.resumeCandidates) {
+          resumeMap.set(c.cascadeId, { daemon: c.daemon, reason: 'cut_now' });
+        }
+        if (Array.isArray(localInspection.subagentParentCandidates)) {
+          for (const p of localInspection.subagentParentCandidates) {
+            if (!resumeMap.has(p.cascadeId)) {
+              resumeMap.set(p.cascadeId, { daemon: p.daemon, reason: 'subagent_cut' });
+            }
+          }
+        }
+        for (const e of localInspection.errorTerminatedRoots) {
+          if (
+            extSync.trackedRunningCascades.has(e.cascadeId) ||
+            extSync.trackedSubagentParents.has(e.cascadeId) ||
+            (e.lastModifiedMs > 0 && e.lastModifiedMs >= extSync.queuedAt - 2000)
+          ) {
+            resumeMap.set(e.cascadeId, { daemon: e.daemon, reason: 'usage_limit' });
+          }
+        }
+      }
+      const resumeList = Array.from(resumeMap.entries()).map(([cascadeId, info]) => ({
+        cascadeId,
+        daemon: info.daemon,
+        reason: info.reason
+      }));
+      await this.flushPendingAntigravityExternalSync('cut_now', resumeList);
+      return;
+    }
+    const inspection = await this.inspectAntigravityCascadesForSharedKeyringWrite();
+    if (this.disposed || this.pendingAntigravityDrain !== drain) return;
+    // Only include THIS window's own local cascades for Window A's resume pipeline; sibling
+    // windows sync and recover independently via `pendingAntigravityExternalSync`.
+    const resumeMap = new Map<
+      string,
+      { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason?: 'usage_limit' | 'cut_now' | 'subagent_cut' }
+    >();
+    if (inspection) {
+      for (const c of inspection.resumeCandidates) {
+        if (c.isSiblingDaemon) continue;
+        resumeMap.set(c.cascadeId, { daemon: c.daemon, reason: 'cut_now' });
+      }
+      if (Array.isArray(inspection.subagentParentCandidates)) {
+        for (const p of inspection.subagentParentCandidates) {
+          if (p.isSiblingDaemon || resumeMap.has(p.cascadeId)) continue;
+          resumeMap.set(p.cascadeId, { daemon: p.daemon, reason: 'subagent_cut' });
+        }
+      }
+      // Also include tracked or recent 0%-stopped local cascades if Cut Now fires between 1200ms polls.
+      for (const e of inspection.errorTerminatedRoots) {
+        if (e.isSiblingDaemon) continue;
+        if (
+          drain.trackedRunningCascades.has(e.cascadeId) ||
+          drain.trackedSubagentParents.has(e.cascadeId) ||
+          (e.lastModifiedMs > 0 && e.lastModifiedMs >= drain.queuedAt - 2000)
+        ) {
+          resumeMap.set(e.cascadeId, { daemon: e.daemon, reason: 'usage_limit' });
+        }
+      }
+    }
+    const resumeList = Array.from(resumeMap.entries()).map(([cascadeId, info]) => ({
+      cascadeId,
+      daemon: info.daemon,
+      reason: info.reason
+    }));
+    await this.executePendingAntigravityDrain('cut_now', resumeList, inspection);
+  }
+
+  private async pollAntigravityDrainOnce(): Promise<void> {
+    if (this.disposed || !this.pendingAntigravityDrain) return;
+    const drain = this.pendingAntigravityDrain;
+    if (drain.pollInFlight) return;
+    drain.pollInFlight = true;
+    try {
+      const hasInspect =
+        typeof this.quotaService.inspectAllActiveAntigravityCascades === 'function' ||
+        typeof (this.quotaService as any).inspectLocalAntigravityCascades === 'function';
+      if (!hasInspect) {
+        await this.executePendingAntigravityDrain('boundary', [], null);
+        return;
+      }
+      const inspection = await this.inspectAntigravityCascadesForSharedKeyringWrite();
+      if (this.disposed || this.pendingAntigravityDrain !== drain) return;
+      if (!inspection) {
+        this.scheduleAntigravityDrainPoll(1500);
+        return;
+      }
+      if (
+        inspection.daemonsQueried === 0 &&
+        typeof (this.quotaService as any).hasLiveDaemons === 'function' &&
+        (this.quotaService as any).hasLiveDaemons()
+      ) {
+        // Transient daemon RPC timeout while live daemons exist: retry instead of prematurely cutting.
+        this.scheduleAntigravityDrainPoll(1500);
+        return;
+      }
+
+      this.recordAntigravityTrackedCandidates(
+        inspection,
+        drain.trackedRunningCascades,
+        drain.trackedSubagentParents,
+        undefined,
+        true
+      );
+
+      // Include BOTH previously observed local running cascades AND any local root cascade that
+      // started and hit EXECUTOR_TERMINATION_REASON_ERROR between 1200ms drain polls.
+      const errorStoppedTracked = inspection.errorTerminatedRoots
+        .filter(
+          (e) =>
+            !e.isSiblingDaemon &&
+            (drain.trackedRunningCascades.has(e.cascadeId) ||
+              drain.trackedSubagentParents.has(e.cascadeId) ||
+              (e.lastModifiedMs > 0 && e.lastModifiedMs >= drain.queuedAt - 2000))
+        )
+        .map((e) => ({ cascadeId: e.cascadeId, daemon: e.daemon, reason: 'usage_limit' as const }));
+
+      const onlyWaitingPromptsRemain =
+        inspection.blockingCascades.length > 0 &&
+        inspection.blockingCascades.every((c) => c.isWaitingOnUser);
+
+      if (inspection.blockingCascades.length === 0) {
+        if (errorStoppedTracked.length > 0) {
+          // A tracked chat or /goal stopped with EXECUTOR_TERMINATION_REASON_ERROR while
+          // draining (e.g. Account A hit 0% quota). Swap cleanly and auto-resume it on Account B.
+          await this.executePendingAntigravityDrain(
+            'usage_limit',
+            errorStoppedTracked,
+            inspection
+          );
+          return;
+        }
+        await this.executePendingAntigravityDrain('boundary', [], inspection);
+        return;
+      }
+
+      // Multi-tab /grill-me fix: if Tab 1's active chat or /goal hit 0% quota while draining
+      // and the ONLY remaining blocking cascades are idle waiting prompts (e.g. an untouched
+      // /grill-me or /plan approval card in Tab 2), cut immediately so Tab 1 resumes on
+      // Account B while Tab 2 stays cleanly paused (never auto-answered).
+      if (errorStoppedTracked.length > 0 && onlyWaitingPromptsRemain) {
+        await this.executePendingAntigravityDrain(
+          'usage_limit',
+          errorStoppedTracked,
+          inspection
+        );
+        return;
+      }
+      const nextCount = inspection.blockingCascades.length;
+      const nextWaiting = inspection.blockingCascades.some((c) => c.isWaitingOnUser);
+      const nextDaemonTasks = inspection.idleDaemonTaskCount > 0;
+      const nextBackgroundOnly = this.computeAntigravityBackgroundOnly(inspection);
+      const { siblingWindowCount: nextSiblings, hasLocalWork: nextHasLocal } =
+        this.resolveAntigravityCrossWindowCounts(inspection);
+      if (
+        drain.activeCount !== nextCount ||
+        drain.hasWaitingPrompt !== nextWaiting ||
+        drain.hasDaemonTasks !== nextDaemonTasks ||
+        drain.hasBackgroundOnly !== nextBackgroundOnly ||
+        drain.siblingWindowCount !== nextSiblings ||
+        drain.hasLocalWork !== nextHasLocal
+      ) {
+        drain.activeCount = nextCount;
+        drain.hasWaitingPrompt = nextWaiting;
+        drain.hasDaemonTasks = nextDaemonTasks;
+        drain.hasBackgroundOnly = nextBackgroundOnly;
+        drain.siblingWindowCount = nextSiblings;
+        drain.hasLocalWork = nextHasLocal;
+        if (this.lastFrame) {
+          this.renderFrame(this.lastFrame);
+        }
+      }
+
+      this.scheduleAntigravityDrainPoll(1200);
+    } finally {
+      if (this.pendingAntigravityDrain === drain) {
+        drain.pollInFlight = false;
+      }
+    }
+  }
+
+  private async executePendingAntigravityDrain(
+    triggerKind: 'boundary' | 'usage_limit' | 'cut_now',
+    resumeCascades: Array<{
+      cascadeId: string;
+      daemon: { httpPort: number; pid?: number; csrfToken: string };
+      reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+    }>,
+    inspection: AntigravityCascadeInspection | null
+  ): Promise<void> {
+    if (this.disposed) return;
+    const drain = this.pendingAntigravityDrain;
+    if (!drain) return;
+    if (
+      this.switchesInFlight.has('antigravity') ||
+      (drain.isAutoFailover && this.failoverInFlight.has('antigravity'))
+    ) {
+      // Do not drop a queued drain while a 0% escalation probe or switch is in flight; retry soon.
+      this.scheduleAntigravityDrainPoll(800);
+      return;
+    }
+    this.clearPendingAntigravityDrain(false);
+
+    const isUsageLimitRecovery = triggerKind === 'usage_limit';
+    const idleDaemonTaskCount = inspection?.idleDaemonTaskCount || 0;
+    const skipSiblingDaemonPids =
+      (triggerKind === 'cut_now' || triggerKind === 'usage_limit') &&
+      inspection?.busyDaemonPids?.size
+        ? new Set<number>(inspection.busyDaemonPids)
+        : undefined;
+
+    const coordinatedAntigravityCut: 'cut_now' | 'usage_limit' | undefined =
+      triggerKind === 'usage_limit'
+        ? 'usage_limit'
+        : triggerKind === 'cut_now'
+          ? 'cut_now'
+          : undefined;
+    const localStoppedFiniteBgTasks =
+      triggerKind === 'cut_now' || triggerKind === 'usage_limit'
+        ? this.countFiniteBackgroundTasks(inspection, true)
+        : 0;
+
+    if (drain.isAutoFailover) {
+      await this.executeDeferredAntigravityAutoFailover(drain, {
+        triggerKind,
+        resumeCascades,
+        isUsageLimitRecovery,
+        idleDaemonTaskCount,
+        skipSiblingDaemonPids,
+        coordinatedAntigravityCut,
+        localStoppedFiniteBgTasks
+      });
+      return;
+    }
+
+    const targetExists = this.vault
+      .listProfiles()
+      .some((p) => p.id === drain.targetProfileId);
+    if (!targetExists) {
+      if (this.lastFrame) this.renderFrame(this.lastFrame);
+      return;
+    }
+
+    await this.handleSwitch(drain.targetProfileId, 'antigravity', false, {
+      forceImmediate: true,
+      origin: drain.origin,
+      skipCliClaimPrompt: drain.skipCliClaimPrompt,
+      isUsageLimitRecovery,
+      resumeAntigravityCascades: resumeCascades,
+      idleDaemonTaskCount,
+      skipSiblingDaemonPids,
+      coordinatedAntigravityCut,
+      localStoppedFiniteBgTasks
+    });
+  }
+
+  private async executeDeferredAntigravityAutoFailover(
+    drain: NonNullable<UIController['pendingAntigravityDrain']>,
+    exec: {
+      triggerKind: 'boundary' | 'usage_limit' | 'cut_now';
+      resumeCascades: Array<{
+        cascadeId: string;
+        daemon: { httpPort: number; pid?: number; csrfToken: string };
+        reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+      }>;
+      isUsageLimitRecovery: boolean;
+      idleDaemonTaskCount: number;
+      skipSiblingDaemonPids?: Set<number>;
+      coordinatedAntigravityCut?: 'cut_now' | 'usage_limit' | 'autopilot';
+      localStoppedFiniteBgTasks?: number;
+    }
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      this.switchesInFlight.has('antigravity') ||
+      this.failoverInFlight.has('antigravity')
+    ) {
+      if (!this.disposed && this.lastFrame) {
+        this.renderFrame(this.lastFrame);
+      }
+      return;
+    }
+    const now = Date.now();
+    const ctx = this.resolveFailoverContext('antigravity');
+    if (
+      drain.fromProfileId &&
+      ctx.activeProfile?.id &&
+      ctx.activeProfile.id !== drain.fromProfileId
+    ) {
+      if (this.lastFrame) this.renderFrame(this.lastFrame);
+      return;
+    }
+    const isHardZeroEmergency = Boolean(!drain.isTestCut && exec.isUsageLimitRecovery);
+    if (!drain.isTestCut) {
+      const preRail = this.getFailoverRailSafe('antigravity');
+      if (!preRail.enabled) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const sameLocalOrigin =
+        !isHardZeroEmergency ||
+        !ctx.activeProfile?.id ||
+        this.lastAutoFailoverFromProfileId.antigravity === ctx.activeProfile.id;
+      if (sameLocalOrigin && now - this.lastAutoFailoverAt.antigravity < FAILOVER_COOLDOWN_MS) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const recentStamp = readRecentFailoverStamp('antigravity');
+      const sameStampOrigin =
+        !isHardZeroEmergency ||
+        !ctx.activeProfile?.id ||
+        !recentStamp?.fromProfileId ||
+        recentStamp.fromProfileId === ctx.activeProfile.id;
+      if (recentStamp && sameStampOrigin && now - recentStamp.completedAt < FAILOVER_COOLDOWN_MS) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+    }
+
+    this.failoverInFlight.add('antigravity');
+    let lock: FailoverLockPayload | null = null;
+    try {
+      lock = acquireFailoverLock(
+        'antigravity',
+        {
+          windowId: this.failoverWindowId,
+          fromProfileId: ctx.activeProfile?.id || null
+        },
+        now
+      );
+      if (!lock) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+
+      const claimedIds = this.getClaimedProfileIds('antigravity');
+      const rail = this.getFailoverRailSafe('antigravity');
+      if (!drain.isTestCut && !rail.enabled) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const thresholdPct = this.getFailoverThresholdPct();
+      const queue = sanitizeFailoverRailQueue({
+        rawQueue: drain.isTestCut ? [drain.targetProfileId, ...rail.queue] : rail.queue,
+        profiles: ctx.profiles,
+        activeProfileId: ctx.activeProfile?.id || null
+      });
+      let selectedTarget: ProfileMetadata | null = null;
+      for (const candId of queue) {
+        const candidate = this.vault.listProfiles().find((p) => p.id === candId);
+        if (!candidate) continue;
+        const elig = isProfileEligibleForFailoverRail({
+          provider: 'antigravity',
+          activeProfile: ctx.activeProfile,
+          activePlan: ctx.activePlan,
+          activeAuthMode: ctx.activeAuthMode,
+          candidate,
+          claimedProfileIds: claimedIds
+        });
+        if (!elig.eligible) continue;
+        const checkHealth = (prof: ProfileMetadata) =>
+          isStandbyHealthyForFailover({
+            provider: 'antigravity',
+            candidate: prof,
+            thresholdPct,
+            triggeredPoolKey: drain.triggeredPoolKey ?? null,
+            metricOverride: healExpiredAntigravityMetric(
+              prof.cachedQuota,
+              prof.planOverride || prof.cachedQuota?.plan || null
+            )
+          });
+        const cachedHealth = checkHealth(candidate);
+        const updatedAt = candidate.cachedQuota?.updatedAt || 0;
+        const isStaleSnapshot = updatedAt <= 0 || now - updatedAt > 90_000;
+        if (cachedHealth === 'depleted' && !isStaleSnapshot && !elig.sharedCliWarning) continue;
+        const needsProbe =
+          cachedHealth === 'unknown' || isStaleSnapshot || Boolean(elig.sharedCliWarning);
+        if (!needsProbe && cachedHealth === 'healthy') {
+          selectedTarget = candidate;
+          break;
+        }
+        if (typeof this.quotaService.refreshInactiveProfile === 'function') {
+          let probeTimer: NodeJS.Timeout | null = null;
+          const probeTimeout = new Promise<null>((resolve) => {
+            probeTimer = setTimeout(() => resolve(null), 3500);
+            (probeTimer as any)?.unref?.();
+          });
+          try {
+            await Promise.race([
+              this.quotaService
+                .refreshInactiveProfile(candidate, this.vault, true)
+                .catch(() => null),
+              probeTimeout
+            ]);
+          } finally {
+            if (probeTimer) clearTimeout(probeTimer);
+          }
+          if (this.disposed) return;
+        }
+        const refreshed =
+          this.vault.listProfiles().find((p) => p.id === candidate.id) || candidate;
+        const postElig = isProfileEligibleForFailoverRail({
+          provider: 'antigravity',
+          activeProfile: ctx.activeProfile,
+          activePlan: ctx.activePlan,
+          activeAuthMode: ctx.activeAuthMode,
+          candidate: refreshed,
+          claimedProfileIds: this.getClaimedProfileIds('antigravity')
+        });
+        if (!postElig.eligible) continue;
+        const postHealth = checkHealth(refreshed);
+        if (postHealth === 'healthy' || (postHealth === 'unknown' && cachedHealth === 'healthy')) {
+          selectedTarget = refreshed;
+          break;
+        }
+      }
+      if (!selectedTarget) {
+        vscode.window.showWarningMessage(
+          drain.isTestCut
+            ? 'Charlier · Autopilot test could not switch Antigravity after turn drain: no eligible healthy standby left on the Relay Rail.'
+            : 'Charlier · Autopilot could not switch Antigravity after turn drain: no eligible healthy successor left on the Relay Rail.'
+        );
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+
+      if (this.disposed || this.switchesInFlight.has('antigravity')) {
+        return;
+      }
+      if (!isFailoverLockOwned('antigravity', lock.token)) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      const postProbeCtx = this.resolveFailoverContext('antigravity');
+      if (
+        postProbeCtx.activeProfile?.id === selectedTarget.id ||
+        (ctx.activeProfile?.id &&
+          postProbeCtx.activeProfile?.id &&
+          postProbeCtx.activeProfile.id !== ctx.activeProfile.id)
+      ) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      if (!drain.isTestCut && !this.getFailoverRailSafe('antigravity').enabled) {
+        if (this.lastFrame) this.renderFrame(this.lastFrame);
+        return;
+      }
+      if (exec.triggerKind === 'boundary' && !exec.isUsageLimitRecovery) {
+        const postProbeInsp = await this.inspectAntigravityCascadesForSharedKeyringWrite();
+        if (this.disposed || this.switchesInFlight.has('antigravity')) {
+          return;
+        }
+        if (postProbeInsp && postProbeInsp.blockingCascades.length > 0) {
+          if (lock) {
+            releaseFailoverLock('antigravity', lock.token);
+            lock = null;
+          }
+          this.queueAntigravityDrain(
+            {
+              targetProfileId: selectedTarget.id,
+              targetProfileName: selectedTarget.name,
+              isAutoFailover: true,
+              autoFailoverReason: drain.autoFailoverReason,
+              triggeredPoolKey: drain.triggeredPoolKey ?? null,
+              isTestCut: drain.isTestCut,
+              origin: 'autopilot'
+            },
+            postProbeInsp
+          );
+          return;
+        }
+      }
+
+      const reason =
+        exec.isUsageLimitRecovery && !drain.isTestCut
+          ? 'Antigravity quota hit 0%'
+          : drain.autoFailoverReason || 'autopilot relay';
+
+      this.switchesInFlight.add('antigravity');
+      try {
+        await this.performSwitch(selectedTarget.id, 'antigravity', false, {
+          isAutoFailover: true,
+          autoFailoverReason: reason,
+          isTestCut: drain.isTestCut,
+          forceImmediate: true,
+          isUsageLimitRecovery: exec.isUsageLimitRecovery,
+          resumeAntigravityCascades: exec.resumeCascades,
+          idleDaemonTaskCount: exec.idleDaemonTaskCount,
+          skipSiblingDaemonPids: exec.skipSiblingDaemonPids,
+          coordinatedAntigravityCut: exec.coordinatedAntigravityCut,
+          localStoppedFiniteBgTasks: exec.localStoppedFiniteBgTasks
+        });
+      } finally {
+        this.switchesInFlight.delete('antigravity');
+      }
+
+      const completedAt = Date.now();
+      if (!drain.isTestCut) {
+        this.lastAutoFailoverAt.antigravity = completedAt;
+        this.lastAutoFailoverFromProfileId.antigravity = ctx.activeProfile?.id || null;
+        try {
+          recordFailoverStamp('antigravity', {
+            windowId: this.failoverWindowId,
+            pid: process.pid,
+            fromProfileId: ctx.activeProfile?.id || null,
+            toProfileId: selectedTarget.id,
+            reason,
+            completedAt
+          });
+        } catch {}
+      }
+    } finally {
+      if (lock) {
+        releaseFailoverLock('antigravity', lock.token);
+      }
+      this.failoverInFlight.delete('antigravity');
+    }
+  }
+
   public async handleSwitch(
     profileId: string,
     providerOverride?: ActiveProviderId,
-    cliOnly: boolean = false
+    cliOnly: boolean = false,
+    switchOptions?: {
+      isAutoFailover?: boolean;
+      autoFailoverReason?: string;
+      forceImmediate?: boolean;
+      origin?: 'cockpit' | 'external' | 'autopilot';
+      skipCliClaimPrompt?: boolean;
+      codexTriggerKind?: 'immediate' | 'boundary' | 'cut_now' | 'usage_limit';
+      boundaryDrainedThreadIds?: string[];
+      usageLimitChatThreadIds?: string[];
+      usageLimitGoalThreadIds?: string[];
+      isUsageLimitRecovery?: boolean;
+      resumeAntigravityCascades?: Array<{
+        cascadeId: string;
+        daemon: { httpPort: number; pid?: number; csrfToken: string };
+        reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+      }>;
+      idleDaemonTaskCount?: number;
+      skipSiblingDaemonPids?: Set<number>;
+      coordinatedAntigravityCut?: 'cut_now' | 'usage_limit' | 'autopilot';
+      localStoppedFiniteBgTasks?: number;
+    }
   ): Promise<void> {
     // Resolve the actual target provider BEFORE taking the per-provider switch lock so
     // an Antigravity switch from the other deck cannot collide with a Codex switch.
     const provider = this.resolveProfileProvider(profileId, providerOverride);
     if (this.switchesInFlight.has(provider)) {
-      vscode.window.setStatusBarMessage('$(sync~spin) Still finishing the previous switch...', 1800);
+      if (!switchOptions?.isAutoFailover) {
+        vscode.window.setStatusBarMessage('$(sync~spin) Still finishing the previous switch...', 1800);
+      }
       return;
     }
+
+    // Deferred Turn-Boundary Drain for Antigravity (`agy v1.5.30+`): swapping credentials
+    // triggers `onAuthSessionReplaced` (`CancelAllActive` + `McpManager.ResetForSession` +
+    // `sessionGeneration` web UI reload). Defer all keyring/disk writes and `HasAuthToken`
+    // while ANY chat, `/grill-me`, `/plan`, `/goal`, or subagent is active across live IDE
+    // windows so zero chats or in-flight MCP calls are killed mid-turn.
+    if (provider === 'antigravity' && !cliOnly && !switchOptions?.forceImmediate) {
+      const useAgySurgical = vscode.workspace
+        .getConfiguration('charlier')
+        .get<boolean>('antigravitySurgicalReload', true);
+      const targetMeta = this.vault.listProfiles().find((p) => p.id === profileId);
+      const liveInfo = this.vault.getLiveSessionInfo?.();
+      const activeByEmail = liveInfo?.email
+        ? this.vault
+            .listProfiles()
+            .find((p) => p.email.toLowerCase() === liveInfo.email!.toLowerCase())
+        : undefined;
+      const activeId = activeByEmail?.id || this.vault.getState().activeProfileId;
+      const targetNeedsAuthGate = Boolean(
+        targetMeta && isAntigravityAuthGateStatus(targetMeta.authStatus)
+      );
+
+      if (
+        useAgySurgical &&
+        targetMeta &&
+        activeId !== profileId &&
+        !targetNeedsAuthGate &&
+        !this.antigravityPanelOnAuthGate &&
+        (typeof (this.quotaService as any).inspectLocalAntigravityCascades === 'function' ||
+          typeof this.quotaService.inspectAllActiveAntigravityCascades === 'function')
+      ) {
+        if (this.pendingAntigravityDrain?.targetProfileId === profileId) {
+          if (this.pendingAntigravityDrain.siblingWindowCount > 0) {
+            vscode.window.setStatusBarMessage(
+              `$(info) Use "Cut All Now" in the banner to switch all ${1 + this.pendingAntigravityDrain.siblingWindowCount} Antigravity windows immediately.`,
+              4000
+            );
+            return;
+          }
+          await this.handleCutNowAntigravity();
+          return;
+        }
+        // Confirmed `agy <= 1.5.25` has zero `CancelAllActive` / `McpManager.ResetForSession`:
+        // skip Deferred Turn-Boundary Drain so pinned `<= 1.5.25` runs pure ~15ms zero-reload
+        // Ghost Cut immediately even mid-turn; unknown or `>= 1.5.26` fails safe into drain.
+        // Inspect ALL live `agy --hub` daemons before writing the shared OS Keyring so an active
+        // turn, subagent, handoff gap, waiting prompt, or finite script in ANY open window is
+        // never exposed to `agy`'s shared-keyring focus/visibility `CancelAllActive` bomb.
+        const agyVer =
+          typeof this.quotaService.detectAgyVersionAsync === 'function'
+            ? await this.quotaService
+                .detectAgyVersionAsync()
+                .catch(() => ({ version: null, forcesSessionEpochReload: false }))
+            : { version: null, forcesSessionEpochReload: false };
+        const confirmedSafeLegacyAgy = Boolean(
+          agyVer.version && !agyVer.forcesSessionEpochReload
+        );
+        const inspection = confirmedSafeLegacyAgy
+          ? null
+          : await this.inspectAntigravityCascadesForSharedKeyringWrite();
+        if (this.disposed || this.switchesInFlight.has(provider)) {
+          return;
+        }
+        if (inspection && inspection.blockingCascades.length > 0) {
+          let confirmedClaimed = false;
+          const liveClaimedIds = this.getClaimedProfileIds('antigravity');
+          if (
+            !switchOptions?.isAutoFailover &&
+            !switchOptions?.skipCliClaimPrompt &&
+            liveClaimedIds.has(profileId) &&
+            typeof vscode.window.showWarningMessage === 'function'
+          ) {
+            const claim = this.claimedTerminals.get(
+              this.claimedTerminalKey('antigravity', profileId)
+            );
+            if (claim) {
+              const cliChoice = await vscode.window.showWarningMessage(
+                `Charlier: "${claim.profileName}" is currently claimed by an open Antigravity CLI terminal. Focus that terminal or also switch the IDE onto "${claim.profileName}"?`,
+                { modal: true },
+                'Focus Claimed Terminal',
+                'Switch IDE Anyway'
+              );
+              if (cliChoice === 'Focus Claimed Terminal') {
+                claim.terminal.show?.(false);
+                return;
+              }
+              if (cliChoice !== 'Switch IDE Anyway') {
+                return;
+              }
+              confirmedClaimed = true;
+            }
+          }
+          if (this.disposed || this.switchesInFlight.has(provider)) {
+            return;
+          }
+          const postModalInspection = confirmedClaimed
+            ? (await this.inspectAntigravityCascadesForSharedKeyringWrite()) || inspection
+            : inspection;
+          if (postModalInspection && postModalInspection.blockingCascades.length > 0) {
+            this.queueAntigravityDrain(
+              {
+                targetProfileId: targetMeta.id,
+                targetProfileName: targetMeta.name,
+                isAutoFailover: Boolean(switchOptions?.isAutoFailover),
+                autoFailoverReason: switchOptions?.autoFailoverReason,
+                origin:
+                  switchOptions?.origin ||
+                  (switchOptions?.isAutoFailover ? 'autopilot' : 'external'),
+                skipCliClaimPrompt: confirmedClaimed || switchOptions?.skipCliClaimPrompt
+              },
+              postModalInspection
+            );
+            return;
+          }
+          if (confirmedClaimed || (postModalInspection?.idleDaemonTaskCount || 0) > 0) {
+            switchOptions = {
+              ...switchOptions,
+              skipCliClaimPrompt: confirmedClaimed || switchOptions?.skipCliClaimPrompt,
+              idleDaemonTaskCount: postModalInspection?.idleDaemonTaskCount || 0
+            };
+          }
+        } else if (inspection && inspection.idleDaemonTaskCount > 0) {
+          switchOptions = {
+            ...switchOptions,
+            idleDaemonTaskCount: inspection.idleDaemonTaskCount
+          };
+        }
+      }
+    }
+
+    // Deferred Turn-Boundary Drain for Codex: when a Codex turn is actively generating,
+    // wait cleanly for `turn/completed` before swapping `~/.codex/auth.json` and `codex app-server`
+    // so thought chains never tear and partial sentences never duplicate. Clicking the already-queued
+    // target again (or passing `forceImmediate: true` via Cut Now) interrupts immediately and honestly.
+    if (provider === 'codex' && !cliOnly && !switchOptions?.forceImmediate) {
+      const useCodexSurgical = vscode.workspace
+        .getConfiguration('charlier')
+        .get<boolean>('codexSurgicalReload', true);
+      const targetMeta = this.codexVault.listProfiles().find((p) => p.id === profileId);
+      const liveInfo = this.codexVault.getLiveSessionInfo?.();
+      const activeMatched = liveInfo ? this.codexVault.findMatchingProfile?.(liveInfo) : null;
+      const activeId = activeMatched?.id || this.vault.getState().activeCodexProfileId;
+      const targetNeedsAuthGate = Boolean(
+        targetMeta && isCodexAuthGateStatus(targetMeta.authStatus)
+      );
+
+      if (
+        useCodexSurgical &&
+        targetMeta &&
+        activeId !== profileId &&
+        !targetNeedsAuthGate &&
+        !this.codexPanelOnAuthGate
+      ) {
+        if (this.pendingCodexDrain?.targetProfileId === profileId) {
+          await this.handleCutNowCodex();
+          return;
+        }
+        const reconcileFn = (this.codexQuotaService as any).reconcileActiveCodexWorkAsync;
+        if (typeof reconcileFn === 'function') {
+          await reconcileFn.call(this.codexQuotaService, 350).catch(() => null);
+        }
+        if (this.disposed || this.switchesInFlight.has(provider)) {
+          return;
+        }
+        const activeWork = this.getCodexActiveWorkSummary();
+        if (activeWork.totalBlockingCount > 0) {
+          let confirmedClaimed = false;
+          const liveClaimedIds = this.getClaimedProfileIds('codex');
+          if (
+            !switchOptions?.isAutoFailover &&
+            !switchOptions?.skipCliClaimPrompt &&
+            liveClaimedIds.has(profileId) &&
+            typeof vscode.window.showWarningMessage === 'function'
+          ) {
+            const claim = this.claimedTerminals.get(this.claimedTerminalKey('codex', profileId));
+            if (claim) {
+              const cliChoice = await vscode.window.showWarningMessage(
+                `Charlier: "${claim.profileName}" is currently claimed by an open Codex CLI terminal. Focus that terminal or also switch the IDE onto "${claim.profileName}"?`,
+                { modal: true },
+                'Focus Claimed Terminal',
+                'Switch IDE Anyway'
+              );
+              if (cliChoice === 'Focus Claimed Terminal') {
+                claim.terminal.show?.(false);
+                return;
+              }
+              if (cliChoice !== 'Switch IDE Anyway') {
+                return;
+              }
+              confirmedClaimed = true;
+            }
+          }
+          if (this.disposed || this.switchesInFlight.has(provider)) {
+            return;
+          }
+
+          // Re-check after any modal prompt: if the turn/background task already finished, cut at 0ms now!
+          if (this.getCodexActiveWorkSummary().totalBlockingCount > 0) {
+            this.queueCodexDrain({
+              targetProfileId: targetMeta.id,
+              targetProfileName: targetMeta.name,
+              isAutoFailover: Boolean(switchOptions?.isAutoFailover),
+              autoFailoverReason: switchOptions?.autoFailoverReason,
+              origin: switchOptions?.origin || (switchOptions?.isAutoFailover ? 'autopilot' : 'external'),
+              skipCliClaimPrompt: confirmedClaimed || switchOptions?.skipCliClaimPrompt
+            });
+            return;
+          }
+          if (confirmedClaimed) {
+            switchOptions = { ...switchOptions, skipCliClaimPrompt: true };
+          }
+        }
+      }
+    }
+
     this.switchesInFlight.add(provider);
     try {
-      await this.performSwitch(profileId, provider, cliOnly);
+      await this.performSwitch(profileId, provider, cliOnly, switchOptions);
     } finally {
       this.switchesInFlight.delete(provider);
     }
@@ -3170,7 +7645,12 @@ export class UIController implements vscode.Disposable {
   ): Promise<ProfileMetadata | null> {
     if (provider === 'codex') {
       const cachedMetric = this.codexQuotaService.getCachedMetric();
-      const saved = this.codexVault.autoSaveUnsavedActiveSession(cachedMetric);
+      const liveCodex = this.codexVault.getLiveSessionInfo();
+      const activeCodexHealth = (this.codexQuotaService as any).getActiveAuthHealth?.(liveCodex);
+      const saved = this.codexVault.autoSaveUnsavedActiveSession(
+        cachedMetric,
+        activeCodexHealth || undefined
+      );
       if (saved) {
         this.clearCodexUnsavedDismissal(saved.accountId, saved.email);
         vscode.window.showInformationMessage(
@@ -3188,20 +7668,22 @@ export class UIController implements vscode.Disposable {
       this.lastFrame?.agy.live.email ||
       ''
     ).trim();
+    const activeHealth = (this.quotaService as any).getActiveAuthHealth?.(resolvedEmail || null);
+    const resolvedAuthStatus =
+      live.authStatus ||
+      cachedSummary?.authStatus ||
+      activeHealth?.authStatus ||
+      this.lastFrame?.agy.live.authStatus;
     const liveMetric =
+      !isAntigravityAuthGateStatus(resolvedAuthStatus) &&
       cachedSummary &&
       cachedSummary.groups.length > 0 &&
       quotaMatchesIdentity(cachedSummary.email, resolvedEmail || null)
         ? this.quotaService.parseMetrics(cachedSummary)
         : null;
-    const activeHealth = (this.quotaService as any).getActiveAuthHealth?.(resolvedEmail || null);
     const saved = await this.vault.autoSaveUnsavedActiveSessionAsync(liveMetric, {
       email: resolvedEmail || undefined,
-      authStatus:
-        live.authStatus ||
-        cachedSummary?.authStatus ||
-        activeHealth?.authStatus ||
-        this.lastFrame?.agy.live.authStatus,
+      authStatus: resolvedAuthStatus,
       authErrorCode:
         live.authErrorCode ||
         cachedSummary?.authErrorCode ||
@@ -3298,6 +7780,34 @@ export class UIController implements vscode.Disposable {
     }
   }
 
+  private resolveCliInvocationToken(
+    binaryName: 'codex' | 'agy',
+    resolved: CliBinaryResolution
+  ): string {
+    if (resolved.source === 'config' && resolved.executablePath) {
+      const base = path.basename(resolved.executablePath);
+      if (base && /^[A-Za-z0-9._-]+$/.test(base)) {
+        const strippedWin =
+          process.platform === 'win32' && /\.(exe|cmd|bat)$/i.test(base)
+            ? base.slice(0, -4)
+            : base;
+        if (strippedWin.toLowerCase() === binaryName) {
+          return binaryName;
+        }
+        return base;
+      }
+      // Custom configured path with spaces or special characters in its basename:
+      // invoke the exact executable quoted for the active shell instead of falling back to bare PATH.
+      const escaped = resolved.executablePath.replace(/"/g, '\\"');
+      const shell = String((vscode.env as any)?.shell || '').toLowerCase();
+      if (process.platform === 'win32' && (shell.includes('powershell') || shell.includes('pwsh'))) {
+        return `& "${escaped}"`;
+      }
+      return `"${escaped}"`;
+    }
+    return binaryName;
+  }
+
   private launchClaimedCliTerminal(
     provider: ActiveProviderId,
     meta: ProfileMetadata
@@ -3309,6 +7819,11 @@ export class UIController implements vscode.Disposable {
       this.promptMissingCliBinary(provider);
       return false;
     }
+    const invokeCmd = this.resolveCliInvocationToken(binaryName, resolved);
+    const executableBasename =
+      resolved.source === 'config' && resolved.executablePath
+        ? path.basename(resolved.executablePath)
+        : undefined;
 
     const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
     const isolated =
@@ -3325,19 +7840,21 @@ export class UIController implements vscode.Disposable {
       this.onCliTerminalLaunched?.(term, provider);
       term.show?.(false);
       term.sendText?.(
-        provider === 'codex' ? 'codex --no-daemon' : 'agy',
+        provider === 'codex' ? `${invokeCmd} --no-daemon` : invokeCmd,
         true
       );
       this.claimedTerminals.set(this.claimedTerminalKey(provider, meta.id), {
         terminal: term,
         provider,
         profileId: meta.id,
-        profileName: meta.name
+        profileName: meta.name,
+        executableBasename
       });
       this.launchedCliTerminals.set(term, {
         provider,
         profileId: meta.id,
-        profileName: meta.name
+        profileName: meta.name,
+        executableBasename
       });
       return true;
     }
@@ -3363,6 +7880,7 @@ export class UIController implements vscode.Disposable {
       this.suppressUnsavedPromptUntil = Date.now() + 2500;
 
       if (provider === 'codex') {
+        this.clearPendingCodexDrain(false);
         this.muteExternalWatcher?.(4000);
         this.cliCodexProfileId = null;
         this.vault.setActiveCodexProfileId(null);
@@ -3372,6 +7890,7 @@ export class UIController implements vscode.Disposable {
           liveMetric: this.codexQuotaService.getCachedMetric()
         });
         await this.codexQuotaService.hotSwapCodexAppServer(null);
+        this.codexPanelOnAuthGate = true;
         this.codexVault.unlinkActiveAuthFileIfPresent?.();
         this.codexQuotaService.invalidateCache();
         this.suppressUnsavedPromptUntil = 0;
@@ -3387,28 +7906,34 @@ export class UIController implements vscode.Disposable {
           `$(key) Ready to re-authenticate "${targetMeta.name}"...`,
           5000
         );
-        const action = await vscode.window.showInformationMessage(
-          `Backed up your previous session. Sign back into Codex profile "${targetMeta.name}" (${targetMeta.email}) in the Codex sidebar or via "codex login".`,
-          'Open Terminal (codex login)',
-          'Got It'
-        );
-        if (
-          action === 'Open Terminal (codex login)' &&
-          typeof vscode.window.createTerminal === 'function'
-        ) {
-          const resolvedCodex = this.resolveCliBinaryForProvider('codex');
-          if (!resolvedCodex) {
-            this.promptMissingCliBinary('codex');
-            return;
+        // Non-blocking toast so `isAddingAccount` unlocks immediately instead of dropping
+        // subsequent `+ Add Account` / re-login clicks while the toast stays open.
+        void Promise.resolve(
+          vscode.window.showInformationMessage(
+            `Backed up your previous session. Sign back into Codex profile "${targetMeta.name}" (${targetMeta.email}) in the Codex sidebar or via "codex login".`,
+            'Open Terminal (codex login)',
+            'Got It'
+          )
+        ).then((action) => {
+          if (
+            action === 'Open Terminal (codex login)' &&
+            typeof vscode.window.createTerminal === 'function'
+          ) {
+            const resolvedCodex = this.resolveCliBinaryForProvider('codex');
+            if (!resolvedCodex) {
+              this.promptMissingCliBinary('codex');
+              return;
+            }
+            const term = vscode.window.createTerminal({
+              name: `Charlier · Re-Auth (${targetMeta.name})`,
+              env: resolvedCodex.pathOverride
+            });
+            this.onCliTerminalLaunched?.(term, 'codex');
+            term.show?.();
+            const invokeCodex = this.resolveCliInvocationToken('codex', resolvedCodex);
+            term.sendText?.(`${invokeCodex} login`);
           }
-          const term = vscode.window.createTerminal({
-            name: `Charlier · Re-Auth (${targetMeta.name})`,
-            env: resolvedCodex.pathOverride
-          });
-          this.onCliTerminalLaunched?.(term, 'codex');
-          term.show?.();
-          term.sendText?.('codex login');
-        }
+        });
         return;
       }
 
@@ -3458,6 +7983,7 @@ export class UIController implements vscode.Disposable {
       this.onCredentialsMutated?.();
       this.shortenExternalWatcherMute?.(250);
       await this.update(true);
+      this.antigravityPanelOnAuthGate = true;
       this.startAwaitingLoginWatch('antigravity', prevEmail);
 
       await Promise.race([
@@ -3497,8 +8023,32 @@ export class UIController implements vscode.Disposable {
   private async performSwitch(
     profileId: string,
     provider: ActiveProviderId,
-    cliOnly: boolean = false
+    cliOnly: boolean = false,
+    switchOptions?: {
+      isAutoFailover?: boolean;
+      isTestCut?: boolean;
+      autoFailoverReason?: string;
+      forceImmediate?: boolean;
+      origin?: 'cockpit' | 'external' | 'autopilot';
+      skipCliClaimPrompt?: boolean;
+      codexTriggerKind?: 'immediate' | 'boundary' | 'cut_now' | 'usage_limit';
+      boundaryDrainedThreadIds?: string[];
+      usageLimitChatThreadIds?: string[];
+      usageLimitGoalThreadIds?: string[];
+      isUsageLimitRecovery?: boolean;
+      resumeAntigravityCascades?: Array<{
+        cascadeId: string;
+        daemon: { httpPort: number; pid?: number; csrfToken: string };
+        reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+      }>;
+      idleDaemonTaskCount?: number;
+      skipSiblingDaemonPids?: Set<number>;
+      coordinatedAntigravityCut?: 'cut_now' | 'usage_limit' | 'autopilot';
+      localStoppedFiniteBgTasks?: number;
+    }
   ): Promise<void> {
+    const isAutoFailover = Boolean(switchOptions?.isAutoFailover);
+    const autoFailoverReason = switchOptions?.autoFailoverReason;
     // Prune closed terminals before checking live CLI claims
     const liveClaimedIds = this.getClaimedProfileIds(provider);
     if (cliOnly && liveClaimedIds.has(profileId)) {
@@ -3523,6 +8073,16 @@ export class UIController implements vscode.Disposable {
     const targetMeta = targetProfiles.find((p) => p.id === profileId);
 
     if (
+      isAutoFailover &&
+      targetMeta &&
+      (provider === 'codex'
+        ? isCodexAuthGateStatus(targetMeta.authStatus)
+        : isAntigravityAuthGateStatus(targetMeta.authStatus))
+    ) {
+      return;
+    }
+
+    if (
       cliOnly &&
       targetMeta &&
       targetMeta.authStatus === 'unverified'
@@ -3542,6 +8102,8 @@ export class UIController implements vscode.Disposable {
 
     if (
       !cliOnly &&
+      !isAutoFailover &&
+      !switchOptions?.skipCliClaimPrompt &&
       liveClaimedIds.has(profileId) &&
       typeof vscode.window.showWarningMessage === 'function'
     ) {
@@ -3568,6 +8130,7 @@ export class UIController implements vscode.Disposable {
 
     if (
       !cliOnly &&
+      !isAutoFailover &&
       targetMeta &&
       (targetMeta.authStatus === 'revoked' ||
         targetMeta.authStatus === 'expired') &&
@@ -3693,6 +8256,21 @@ export class UIController implements vscode.Disposable {
       return;
     }
 
+    // Clear any queued drain only AFTER all modal guards (CLI Claimed / RE-AUTH) have been confirmed.
+    if (provider === 'codex') {
+      this.clearPendingCodexDrain(false);
+      if (!switchOptions?.isTestCut) {
+        this.pendingCodexUsageLimitChats.clear();
+        this.pendingCodexUsageLimitGoals.clear();
+        this.pendingCodexUsageLimitAt = 0;
+      }
+    } else {
+      this.externalAgySyncSeq++;
+      this.flushingAntigravityExternalSyncEmail = null;
+      this.clearPendingAntigravityDrain(false);
+      this.clearPendingAntigravityExternalSync(false);
+    }
+
     this.suppressUnsavedPromptUntil = Date.now() + 3000;
 
     if (provider === 'codex') {
@@ -3701,17 +8279,74 @@ export class UIController implements vscode.Disposable {
         await this.autoSaveActiveBeforeSwitch('codex');
         const prevLiveInfo = this.codexVault.getLiveSessionInfo();
         const prevMatched = this.codexVault.findMatchingProfile(prevLiveInfo);
+        const prevCodexHealth = (this.codexQuotaService as any).getActiveAuthHealth?.(prevLiveInfo);
+        const outgoingCodexAuthStatus =
+          prevCodexHealth?.authStatus ||
+          prevLiveInfo?.authStatus ||
+          prevMatched?.authStatus ||
+          null;
+        const outgoingCodexAuthMode =
+          prevLiveInfo?.authMode || prevMatched?.authMode || null;
+        const hasPrevCodexLive = Boolean(prevLiveInfo && typeof prevLiveInfo === 'object');
+        const outgoingCodexSignedOut = Boolean(
+          !prevMatched &&
+            hasPrevCodexLive &&
+            !prevLiveInfo.authMode &&
+            prevLiveInfo.hasOAuthCreds === false &&
+            !prevLiveInfo.email &&
+            !prevLiveInfo.accountId
+        );
+        const forceCodexAuthGateRemount =
+          this.codexPanelOnAuthGate ||
+          outgoingCodexSignedOut ||
+          (this.awaitingLoginProvider === 'codex' && this.isAwaitingNewLogin());
         const cachedActiveMetric = this.codexQuotaService.getCachedMetric();
-        if (prevMatched && prevMatched.id !== profileId && cachedActiveMetric) {
-          this.codexVault.updateProfileCachedQuota(prevMatched.id, cachedActiveMetric);
+        if (prevMatched && prevMatched.id !== profileId) {
+          const existingDiskUpdatedAt = prevMatched.cachedQuota?.updatedAt || 0;
+          const memUpdatedAt = cachedActiveMetric?.updatedAt || 0;
+          if (cachedActiveMetric && memUpdatedAt >= existingDiskUpdatedAt) {
+            this.codexVault.updateProfileCachedQuota(prevMatched.id, cachedActiveMetric);
+          }
+          if (
+            isCodexAuthGateStatus(outgoingCodexAuthStatus) &&
+            prevMatched.authStatus !== outgoingCodexAuthStatus
+          ) {
+            this.codexVault.updateProfileAuthHealth(prevMatched.id, {
+              authStatus: outgoingCodexAuthStatus as 'revoked' | 'expired',
+              authErrorCode:
+                prevCodexHealth?.authErrorCode ||
+                prevLiveInfo?.authErrorCode ||
+                prevMatched.authErrorCode,
+              authErrorMessage:
+                prevCodexHealth?.authErrorMessage ||
+                prevLiveInfo?.authErrorMessage ||
+                prevMatched.authErrorMessage,
+              authCheckedAt: Date.now()
+            });
+          }
         }
 
         const meta = await this.codexVault.switchProfile(profileId, cachedActiveMetric);
         this.codexQuotaService.primeActiveAccountKey(this.codexVault);
         this.cliCodexProfileId = null;
         this.vault.setActiveCodexProfileId(meta.id);
+        this.onProfileBecameActiveInIde('codex', meta.id);
         this.codexQuotaService.invalidateCache();
         this.onCredentialsMutated?.();
+        const targetCodexOnAuthGate = isCodexAuthGateStatus(meta.authStatus);
+        if (targetCodexOnAuthGate) {
+          this.codexPanelOnAuthGate = true;
+        } else {
+          if (this.awaitingLoginProvider === 'codex') {
+            this.stopAwaitingLoginWatch();
+          }
+          if (
+            this.pendingReauthTarget?.provider === 'codex' &&
+            this.pendingReauthTarget.profileId !== meta.id
+          ) {
+            this.pendingReauthTarget = null;
+          }
+        }
 
         const triggerPostSwitchCodexRefresh = () => {
           const refreshTasks: Array<Promise<any>> = [
@@ -3735,20 +8370,161 @@ export class UIController implements vscode.Disposable {
           'codexSurgicalReload',
           true
         );
+        const codexMidTurnMode = config.get<CodexMidTurnBehavior>(
+          'codexMidTurnBehavior',
+          'smart'
+        );
+        const codexSwitchMode = config.get<CodexSwitchMode>(
+          'codexSwitchMode',
+          'smart'
+        );
+        const outgoingCodexPlan =
+          prevMatched?.planOverride ||
+          cachedActiveMetric?.plan ||
+          prevMatched?.cachedQuota?.plan ||
+          prevLiveInfo?.planTier ||
+          null;
+        const decodedTargetAuth = this.codexVault.readDecodedActiveAuth?.();
+        const targetCodexPlan =
+          meta.planOverride ||
+          meta.cachedQuota?.plan ||
+          decodedTargetAuth?.planTier ||
+          this.codexVault.getLiveSessionInfo?.()?.planTier ||
+          (meta.authMode === 'apikey' || decodedTargetAuth?.authMode === 'apikey'
+            ? 'API_KEY'
+            : null);
+        const targetCodexAuthMode: 'chatgpt' | 'apikey' =
+          meta.authMode ||
+          decodedTargetAuth?.authMode ||
+          (String(targetCodexPlan || '').toUpperCase() === 'API_KEY' ? 'apikey' : 'chatgpt');
+        const isUsageLimitRecovery = Boolean(switchOptions?.isUsageLimitRecovery);
+        const effectiveCodexTrigger: 'immediate' | 'boundary' | 'cut_now' | 'usage_limit' =
+          isUsageLimitRecovery
+            ? 'usage_limit'
+            : switchOptions?.codexTriggerKind || 'immediate';
+        const isCodexAuthGateTransition =
+          forceCodexAuthGateRemount ||
+          targetCodexOnAuthGate ||
+          isCodexAuthGateStatus(outgoingCodexAuthStatus);
+        const buildSwapOptsFn = (this.codexQuotaService as any).buildCodexHotSwapOptions;
+        const codexSwapOptions: CodexHotSwapOptions =
+          typeof buildSwapOptsFn === 'function'
+            ? buildSwapOptsFn.call(this.codexQuotaService, {
+                triggerKind: effectiveCodexTrigger,
+                targetMode: targetCodexAuthMode,
+                prevPlan: outgoingCodexPlan,
+                targetPlan: targetCodexPlan,
+                prevAuthMode: outgoingCodexAuthMode,
+                prevAuthStatus: outgoingCodexAuthStatus,
+                targetAuthStatus: meta.authStatus,
+                wasSignedOut: forceCodexAuthGateRemount,
+                isAutoFailover,
+                drainedThreadIds: switchOptions?.boundaryDrainedThreadIds,
+                usageLimitChatIds: switchOptions?.usageLimitChatThreadIds,
+                usageLimitGoalIds: switchOptions?.usageLimitGoalThreadIds
+              })
+            : {
+                continueActiveChats:
+                  effectiveCodexTrigger !== 'boundary' &&
+                  resolveCodexForcedCutAutoContinue(
+                    codexMidTurnMode,
+                    outgoingCodexPlan,
+                    targetCodexPlan,
+                    isUsageLimitRecovery,
+                    false
+                  ),
+                skipStreamingProseChats:
+                  String(codexMidTurnMode || 'smart').trim().toLowerCase() === 'smart' &&
+                  !(isAutoFailover && !isUsageLimitRecovery),
+                skipRegularChatInterrupt: effectiveCodexTrigger === 'boundary',
+                remountUi: resolveCodexRemountNeeded(
+                  codexSwitchMode,
+                  outgoingCodexPlan,
+                  targetCodexPlan,
+                  meta.authStatus,
+                  outgoingCodexAuthStatus,
+                  outgoingCodexAuthMode,
+                  targetCodexAuthMode,
+                  forceCodexAuthGateRemount
+                ),
+                resumeGoalThreadIds: Array.from(
+                  new Set([
+                    ...(switchOptions?.boundaryDrainedThreadIds || []),
+                    ...(switchOptions?.usageLimitChatThreadIds || []),
+                    ...(switchOptions?.usageLimitGoalThreadIds || []),
+                    ...(this.codexQuotaService.getObservedGoalThreadIds?.() || [])
+                  ])
+                ),
+                retryUsageLimitChatThreadIds: switchOptions?.usageLimitChatThreadIds,
+                isUsageLimitRecovery
+              };
+        const continueActiveChats = Boolean(codexSwapOptions.continueActiveChats);
+        const remountCodexUi = Boolean(codexSwapOptions.remountUi);
 
         if (useCodexSurgical) {
           // Kick off surgical stdio hot-swap concurrently with Cockpit/Status Bar repaint
           // so the Codex sidebar starts transitioning in the exact same tick as Charlier.
           const swapPromise = this.codexQuotaService.hotSwapCodexAppServer(
-            meta.authMode || 'chatgpt'
+            targetCodexAuthMode,
+            codexSwapOptions
           );
           const [, swapStatus] = await Promise.all([this.update(true), swapPromise]);
           triggerPostSwitchCodexRefresh();
           if (swapStatus === 'swapped' || swapStatus === 'not-running') {
-            vscode.window.setStatusBarMessage(
-              `$(check) Switched Codex to "${meta.name}" (${meta.email}) · ${
+            if (!targetCodexOnAuthGate) {
+              this.codexPanelOnAuthGate = false;
+            }
+            if (swapStatus === 'swapped' || isAutoFailover) {
+              const hadBoundaryDrain = Boolean(
+                !isUsageLimitRecovery &&
+                  (effectiveCodexTrigger === 'boundary' ||
+                    (switchOptions?.boundaryDrainedThreadIds &&
+                      switchOptions.boundaryDrainedThreadIds.length > 0))
+              );
+              const codexCueDetail =
                 swapStatus === 'swapped'
-                  ? 'Sidebar & CLI hot-swapped live'
+                  ? !remountCodexUi
+                    ? isUsageLimitRecovery
+                      ? continueActiveChats
+                        ? 'ghost swap · recovered from 0% limit'
+                        : 'ghost swap · 0% limit swapped cleanly'
+                      : hadBoundaryDrain
+                        ? 'ghost swap · turn finished cleanly'
+                        : continueActiveChats
+                          ? 'ghost swap · chats & Goals live'
+                          : 'ghost swap · Goals live, open chat ready'
+                    : isCodexAuthGateTransition
+                      ? 'session reconnected'
+                      : isUsageLimitRecovery
+                        ? continueActiveChats
+                          ? 'tier synced · recovered from 0% limit'
+                          : 'tier synced · Goals live, chats paused'
+                        : hadBoundaryDrain
+                          ? 'tier synced · turn finished cleanly'
+                          : continueActiveChats
+                            ? 'tier synced · chats & Goals live'
+                            : 'tier synced · Goals live, chats paused'
+                  : 'CLI & next sidebar launch ready';
+              const fullDetail =
+                isAutoFailover && autoFailoverReason
+                  ? `${autoFailoverReason} · ${codexCueDetail}`
+                  : codexCueDetail;
+              this.flashLiveCutCue(
+                'codex',
+                meta.name,
+                fullDetail,
+                isAutoFailover ? 'AUTO-CUT' : 'LIVE CUT',
+                isAutoFailover ? 2600 : 2200
+              );
+            }
+            vscode.window.setStatusBarMessage(
+              `$(check) ${isAutoFailover ? 'Auto-cut' : 'Switched'} Codex to "${meta.name}" (${meta.email}) · ${
+                swapStatus === 'swapped'
+                  ? !remountCodexUi
+                    ? 'Ghost-swapped live (zero reload)'
+                    : isCodexAuthGateTransition
+                      ? 'Session reconnected cleanly'
+                      : 'Sidebar & CLI hot-swapped live'
                   : 'CLI & next sidebar launch ready'
               }`,
               4500
@@ -3772,11 +8548,14 @@ export class UIController implements vscode.Disposable {
         vscode.window.showErrorMessage(
           `Failed to switch Codex profile: ${err.message}`
         );
+      } finally {
+        this.shortenExternalWatcherMute?.(350);
       }
       return;
     }
 
     // Antigravity switch flow
+    let mismatchRespawnPending = false;
     try {
       this.muteExternalWatcher?.(8000);
       const autoSaved = await this.autoSaveActiveBeforeSwitch('antigravity');
@@ -3784,14 +8563,78 @@ export class UIController implements vscode.Disposable {
       const prevIdeAntigravityId =
         autoSaved?.id || this.vault.getState().activeProfileId;
       const cachedSummary = this.quotaService.getCachedSummary();
+      const liveBefore = this.vault.getLiveSessionInfo?.();
+      const outgoingByState = prevIdeAntigravityId
+        ? profiles.find((p) => p.id === prevIdeAntigravityId)
+        : undefined;
+      const outgoingByLive = liveBefore?.email
+        ? profiles.find((p) => p.email.toLowerCase() === liveBefore.email!.toLowerCase())
+        : undefined;
+      const outgoingBySummary = cachedSummary?.email
+        ? profiles.find(
+            (p) => p.email.toLowerCase() === cachedSummary.email!.toLowerCase()
+          )
+        : undefined;
+      // Prefer live disk/keyring ground-truth email when state.activeProfileId is stale.
       const outgoing =
-        (prevIdeAntigravityId &&
-          profiles.find((p) => p.id === prevIdeAntigravityId)) ||
-        (cachedSummary?.email
-          ? profiles.find(
-              (p) => p.email.toLowerCase() === cachedSummary.email!.toLowerCase()
-            )
-          : undefined);
+        (outgoingByLive &&
+          (!outgoingByState ||
+            outgoingByState.email.toLowerCase() !== outgoingByLive.email.toLowerCase()))
+          ? outgoingByLive
+          : outgoingByState || outgoingByLive || outgoingBySummary;
+      const activeHealthBefore = (this.quotaService as any).getActiveAuthHealth?.(
+        outgoing?.email || liveBefore?.email
+      );
+      const matchedSummaryAuthStatus =
+        cachedSummary &&
+        (!outgoing || quotaMatchesIdentity(cachedSummary.email, outgoing.email))
+          ? cachedSummary.authStatus
+          : undefined;
+      // Prefer live verified health ('ok' or live auth status) over stale disk authStatus so
+      // an already-healed session doesn't force an unnecessary auth-gate reconnect.
+      const outgoingAuthStatus =
+        activeHealthBefore?.authStatus ||
+        matchedSummaryAuthStatus ||
+        liveBefore?.authStatus ||
+        outgoing?.authStatus ||
+        null;
+      const hasLiveBefore = Boolean(liveBefore && typeof liveBefore === 'object');
+      const outgoingSignedOut = Boolean(
+        hasLiveBefore &&
+          liveBefore!.hasOAuthCreds === false &&
+          !(cachedSummary && cachedSummary.groups?.length > 0 && cachedSummary.email)
+      );
+      const forceAuthGateReconnect =
+        this.antigravityPanelOnAuthGate ||
+        outgoingSignedOut ||
+        (this.awaitingLoginProvider === 'antigravity' && this.isAwaitingNewLogin());
+
+      if (
+        outgoing &&
+        outgoing.id !== profileId &&
+        isAntigravityAuthGateStatus(outgoingAuthStatus) &&
+        outgoing.authStatus !== outgoingAuthStatus
+      ) {
+        this.vault.updateProfileAuthHealth(outgoing.id, {
+          authStatus: outgoingAuthStatus as 'revoked' | 'expired' | 'unverified',
+          authErrorCode:
+            activeHealthBefore?.authErrorCode ||
+            cachedSummary?.authErrorCode ||
+            liveBefore?.authErrorCode ||
+            outgoing.authErrorCode,
+          authErrorMessage:
+            activeHealthBefore?.authErrorMessage ||
+            cachedSummary?.authErrorMessage ||
+            liveBefore?.authErrorMessage ||
+            outgoing.authErrorMessage,
+          validationUrl:
+            activeHealthBefore?.validationUrl ||
+            cachedSummary?.validationUrl ||
+            liveBefore?.validationUrl ||
+            outgoing.validationUrl,
+          authCheckedAt: Date.now()
+        });
+      }
 
       if (
         outgoing &&
@@ -3803,7 +8646,7 @@ export class UIController implements vscode.Disposable {
           cachedSummary,
           outgoing.planOverride
         );
-        this.vault.updateProfileCachedQuota(outgoing.id, parsed);
+        this.writeAntigravityCachedQuotaIfFresher(outgoing, parsed);
       }
 
       if (
@@ -3854,6 +8697,7 @@ export class UIController implements vscode.Disposable {
         });
         this.quotaService.invalidate();
         await this.update(true);
+        this.antigravityPanelOnAuthGate = true;
         await Promise.race([
           Promise.allSettled([
             vscode.commands
@@ -3861,6 +8705,9 @@ export class UIController implements vscode.Disposable {
               .then(undefined, () =>
                 vscode.commands.executeCommand('antigravity.signOut')
               ),
+            vscode.commands
+              .executeCommand('antigravity.reconnect')
+              .then(undefined, () => {}),
             vscode.commands
               .executeCommand('antigravity.prioritized.chat.open')
               .then(undefined, () =>
@@ -3870,50 +8717,289 @@ export class UIController implements vscode.Disposable {
           new Promise((resolve) => setTimeout(resolve, 1200))
         ]).catch(() => {});
         this.startAwaitingLoginWatch('antigravity', activeEmail);
-        await this.handleVerifyAccount(targetMeta.id);
+        await this.handleVerifyAccount(targetMeta.id, { skipWatchOverride: true });
         return;
-      }
-
-      const meta = await this.vault.switchProfile(profileId);
-      this.cliAntigravityProfileId = null;
-      this.quotaService.invalidate();
-      this.onCredentialsMutated?.();
-
-      // Refresh outgoing profile quota over Cloud Code HTTPS in the background so
-      // any Gemini/Claude burn right before the switch is captured without blocking the switch!
-      if (outgoing && outgoing.id !== meta.id) {
-        this.quotaService
-          .refreshInactiveProfile(outgoing, this.vault, true)
-          .then(() => this.scheduleUpdate(60, true))
-          .catch(() => {});
       }
 
       const config = vscode.workspace.getConfiguration('charlier');
       const useSurgical = config.get<boolean>('antigravitySurgicalReload', true);
+      const agySwitchMode = config.get<AntigravitySwitchMode>(
+        'antigravitySwitchMode',
+        'smart'
+      );
+      const agyMidTurnMode = config.get<AntigravityMidTurnBehavior>(
+        'antigravityMidTurnBehavior',
+        'smart'
+      );
+      const resumeAntigravityCascades = switchOptions?.resumeAntigravityCascades || [];
+      const targetMetaIsAuthGate = isAntigravityAuthGateStatus(targetMeta?.authStatus);
+      // Capture pre-switch agy version, MCP server count, and active workspace cascadeId
+      // BEFORE mutating credentials/calling HasAuthToken so we adapt reconnect cleanly to
+      // `agy <= 1.5.25` vs `>= 1.5.26`, wait past empty `newMcpSession()`, and reopen the
+      // exact chat the user switched from instead of landing on blank New Chat.
+      const hasAgyVersionDetector =
+        typeof this.quotaService.detectAgyVersionAsync === 'function';
+      const [agyVersionInfo, preSwitchMcpCount, capturedWorkspaceCascadeId] = useSurgical
+        ? await Promise.all([
+            hasAgyVersionDetector
+              ? this.quotaService
+                  .detectAgyVersionAsync()
+                  .catch(() => ({ version: null, forcesSessionEpochReload: true }))
+              : Promise.resolve({ version: null, forcesSessionEpochReload: false }),
+            resumeAntigravityCascades.length > 0 &&
+            typeof this.quotaService.getMcpServerCountSnapshot === 'function'
+              ? this.quotaService
+                  .getMcpServerCountSnapshot(resumeAntigravityCascades.map((c) => c.daemon))
+                  .catch(() => 0)
+              : Promise.resolve(0),
+            !targetMetaIsAuthGate &&
+            typeof this.quotaService.getMostRecentWorkspaceCascadeId === 'function'
+              ? this.quotaService.getMostRecentWorkspaceCascadeId().catch(() => null)
+              : Promise.resolve(null)
+          ])
+        : [{ version: null, forcesSessionEpochReload: false }, 0, null];
 
+      const agyForcesEpochReloadPre = hasAgyVersionDetector
+        ? agyVersionInfo.version === null || agyVersionInfo.forcesSessionEpochReload
+        : agyVersionInfo.forcesSessionEpochReload;
+      const coordinatedCutTrigger = switchOptions?.coordinatedAntigravityCut ?? null;
+      const shouldEmitCoordinatedCut = Boolean(
+        useSurgical &&
+          coordinatedCutTrigger &&
+          agyForcesEpochReloadPre &&
+          !targetMetaIsAuthGate
+      );
+      const cutSignalId = shouldEmitCoordinatedCut
+        ? `${this.failoverWindowId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        : null;
+      const cutFromEmail =
+        outgoing?.email?.trim().toLowerCase() ||
+        liveBefore?.email?.trim().toLowerCase() ||
+        null;
+
+      if (shouldEmitCoordinatedCut && cutSignalId && targetMeta?.email) {
+        writeAntigravityCutSignal({
+          id: cutSignalId,
+          originWindowId: this.failoverWindowId,
+          originPid: process.pid,
+          fromEmail: cutFromEmail,
+          targetEmail: targetMeta.email.trim().toLowerCase(),
+          targetProfileName: targetMeta.name || targetMeta.email,
+          triggerKind: coordinatedCutTrigger!,
+          isAutoFailover,
+          committed: false,
+          createdAt: Date.now()
+        });
+      } else {
+        clearAntigravityCutSignal();
+      }
+
+      let meta: ProfileMetadata;
+      try {
+        meta = await this.vault.switchProfile(profileId);
+      } catch (switchErr) {
+        if (cutSignalId) {
+          clearAntigravityCutSignal(cutSignalId);
+        }
+        throw switchErr;
+      }
+      if (
+        shouldEmitCoordinatedCut &&
+        cutSignalId &&
+        meta?.email &&
+        !isAntigravityAuthGateStatus(meta.authStatus)
+      ) {
+        writeAntigravityCutSignal({
+          id: cutSignalId,
+          originWindowId: this.failoverWindowId,
+          originPid: process.pid,
+          fromEmail: cutFromEmail,
+          targetEmail: meta.email.trim().toLowerCase(),
+          targetProfileName: meta.name || meta.email,
+          triggerKind: coordinatedCutTrigger!,
+          isAutoFailover,
+          committed: true,
+          createdAt: Date.now()
+        });
+        const cleanupTimer = setTimeout(() => {
+          this.cutSignalCleanupTimers.delete(cleanupTimer);
+          clearAntigravityCutSignal(cutSignalId);
+        }, ANTIGRAVITY_CUT_SIGNAL_MAX_MS + 1000);
+        (cleanupTimer as any)?.unref?.();
+        this.cutSignalCleanupTimers.add(cleanupTimer);
+      } else if (cutSignalId) {
+        clearAntigravityCutSignal(cutSignalId);
+      }
+      if (meta?.email) {
+        this.lastHydratedAntigravityEmail = meta.email.trim().toLowerCase();
+      }
+      if (
+        !this.linuxSecretToolWarned &&
+        typeof (this.vault as any).isLinuxSecretToolMissing === 'function' &&
+        (this.vault as any).isLinuxSecretToolMissing()
+      ) {
+        this.linuxSecretToolWarned = true;
+        vscode.window.showWarningMessage(
+          'Charlier: Linux D-Bus keyring is active, but "secret-tool" is not installed. Install "libsecret-tools" so agy picks up account switches cleanly.'
+        );
+      }
+      this.cliAntigravityProfileId = null;
+      this.onProfileBecameActiveInIde('antigravity', meta.id);
+      this.quotaService.invalidate();
+      this.onCredentialsMutated?.();
+      const targetOnAuthGate = isAntigravityAuthGateStatus(meta.authStatus);
+      if (targetOnAuthGate) {
+        this.antigravityPanelOnAuthGate = true;
+      } else {
+        if (this.awaitingLoginProvider === 'antigravity') {
+          this.stopAwaitingLoginWatch();
+        }
+        if (
+          this.pendingReauthTarget?.provider === 'antigravity' &&
+          this.pendingReauthTarget.profileId !== meta.id
+        ) {
+          this.pendingReauthTarget = null;
+        }
+      }
+
+      // Refresh outgoing profile quota over Cloud Code HTTPS in the background so
+      // any Gemini/Claude burn right before the switch is captured without blocking the switch!
+      if (outgoing && outgoing.id !== meta.id) {
+        const freshOutgoing =
+          (typeof (this.vault as any).getProfile === 'function'
+            ? this.vault.getProfile(outgoing.id)
+            : this.vault.listProfiles?.().find((p) => p.id === outgoing.id)) || outgoing;
+        this.quotaService
+          .refreshInactiveProfile(freshOutgoing, this.vault, true)
+          .then(() => this.scheduleUpdate(60, true))
+          .catch(() => {});
+      }
+
+      const matchedSummaryPlan =
+        cachedSummary &&
+        cachedSummary.groups.length > 0 &&
+        (!outgoing || quotaMatchesIdentity(cachedSummary.email, outgoing.email))
+          ? cachedSummary.planTier
+          : null;
+      const outgoingPlan =
+        outgoing?.planOverride ||
+        matchedSummaryPlan ||
+        outgoing?.cachedQuota?.plan ||
+        null;
+      const targetPlan = meta.planOverride || meta.cachedQuota?.plan || null;
+      const isAuthGateTransition =
+        forceAuthGateReconnect ||
+        targetOnAuthGate ||
+        isAntigravityAuthGateStatus(outgoingAuthStatus);
+      const agyForcesEpochReload = hasAgyVersionDetector
+        ? agyVersionInfo.version === null || agyVersionInfo.forcesSessionEpochReload
+        : agyVersionInfo.forcesSessionEpochReload;
+      const shouldReconnectUi = resolveAntigravityReconnectNeeded(
+        agySwitchMode,
+        outgoingPlan,
+        targetPlan,
+        meta.authStatus,
+        outgoingAuthStatus,
+        forceAuthGateReconnect,
+        agyForcesEpochReload
+      );
+      const localHubPids =
+        typeof (this.quotaService as any).getLocalHubPids === 'function'
+          ? (this.quotaService as any).getLocalHubPids()
+          : null;
+      const localResumedCascade =
+        localHubPids && localHubPids.size > 0
+          ? resumeAntigravityCascades.find(
+              (c) => typeof c.daemon?.pid === 'number' && localHubPids.has(c.daemon.pid)
+            )
+          : undefined;
+      // On immediate `HasAuthToken` + `antigravity.reconnect`, trust `antigravity.reconnect`'s own
+      // in-memory `workspaceState["lastConversationId"]` so blank New Chat (`/`), non-project chats
+      // (`workspaces: []`), and any open chat stay intact; only force `openConversation(cid)` when
+      // explicitly auto-resuming a local running/0% cascade, or as a fallback after a daemon respawn.
+      const restoreCascadeId = !targetOnAuthGate
+        ? localHubPids && localHubPids.size > 0
+          ? localResumedCascade?.cascadeId || null
+          : resumeAntigravityCascades[0]?.cascadeId || null
+        : null;
+      const respawnRestoreCascadeId = !targetOnAuthGate
+        ? restoreCascadeId || capturedWorkspaceCascadeId || null
+        : null;
+      const shouldAutoResumeAgy = Boolean(
+        resumeAntigravityCascades.length > 0 &&
+          !targetOnAuthGate &&
+          resolveAntigravityMidTurnAutoContinue(agyMidTurnMode, outgoingPlan, targetPlan)
+      );
+      const idleDaemonTaskCount = switchOptions?.idleDaemonTaskCount || 0;
+      const daemonTaskCue =
+        idleDaemonTaskCount > 0 ? ' · bg tasks reset by agy' : '';
+
+      const mySwitchSeq = ++this.antigravitySwitchSeq;
       if (useSurgical) {
+        const resumeReason: 'usage_limit' | 'cut_now' | 'autopilot' =
+          switchOptions?.isUsageLimitRecovery
+            ? 'usage_limit'
+            : isAutoFailover
+              ? 'autopilot'
+              : 'cut_now';
         const onDaemonSynced = () => {
+          if (this.disposed) return;
+          if (this.vault.getState().activeProfileId !== meta.id) return;
           this.onCredentialsMutated?.();
           this.quotaService
             .getQuotaSummary(true)
-            .then(() => this.scheduleUpdate(60, true))
+            .then(() => {
+              if (this.disposed) return;
+              this.scheduleUpdate(60, true);
+            })
             .catch(() => {});
         };
-        const hydrateFn = (this.quotaService as any).hydrateActiveDaemonInPlace;
-        // Start in-place HasAuthToken hydration concurrently with Cockpit/Status Bar repaint
-        // so `antigravity.reconnect` fires in ~15-20ms right alongside Charlier's own UI update.
-        const hydratePromise: Promise<'hydrated' | 'not-running' | 'needs-respawn'> =
-          typeof hydrateFn === 'function'
-            ? hydrateFn.call(this.quotaService, meta.email, onDaemonSynced)
-            : Promise.resolve('needs-respawn');
-        const [, hydrateStatus] = await Promise.all([this.update(true), hydratePromise]);
-        const respawnStatus =
-          hydrateStatus === 'hydrated'
-            ? 'hydrated'
-            : hydrateStatus === 'not-running'
-              ? 'not-running'
-              : await this.quotaService.respawnActiveDaemon(onDaemonSynced);
+        // Shared per-window local hydration, reconnect, mismatch-respawn, and optimistic 80ms
+        // MCP-ready auto-resume core (zero sibling fan-out; runs concurrently with Cockpit paint).
+        const respawnStatus = await this.executeLocalAntigravityHydrationAndResume({
+          targetEmail: meta.email,
+          shouldReconnectUi,
+          restoreCascadeId,
+          respawnRestoreCascadeId,
+          shouldAutoResume: shouldAutoResumeAgy,
+          resumeCascades: resumeAntigravityCascades,
+          resumeReason,
+          preSwitchMcpCount,
+          isSeqCurrent: () => mySwitchSeq === this.antigravitySwitchSeq,
+          isStillValid: () =>
+            mySwitchSeq === this.antigravitySwitchSeq &&
+            this.vault.getState().activeProfileId === meta.id,
+          onDaemonSynced,
+          onBeforeMismatchRespawn: () => {
+            mismatchRespawnPending = true;
+            this.muteExternalWatcher?.(8000);
+          },
+          onMismatchRespawnDone: (fallbackStatus) => {
+            mismatchRespawnPending = false;
+            this.shortenExternalWatcherMute?.(350);
+            if (fallbackStatus === 'budget-exhausted') {
+              confirmAndReloadForProviderSwitch('antigravity', meta.name, {
+                isFallbackFromSurgical: true,
+                isBudgetGuard: true
+              }).catch(() => {});
+            } else if (fallbackStatus === 'failed') {
+              confirmAndReloadForProviderSwitch('antigravity', meta.name, {
+                isFallbackFromSurgical: true
+              }).catch(() => {});
+            } else if (fallbackStatus === 'respawned' && meta.authStatus !== 'unverified') {
+              this.flashLiveCutCue('antigravity', meta.name, 'chats kept alive', 'RECONNECTED');
+              vscode.window.setStatusBarMessage(
+                `$(check) Switched Antigravity to "${meta.name}" (${meta.email}) · Daemon respawned cleanly`,
+                4500
+              );
+            }
+          },
+          concurrentTask: this.update(true)
+        });
         if (respawnStatus === 'budget-exhausted') {
+          if (!targetOnAuthGate) {
+            this.antigravityPanelOnAuthGate = false;
+          }
           await confirmAndReloadForProviderSwitch('antigravity', meta.name, {
             isFallbackFromSurgical: true,
             isBudgetGuard: true
@@ -3932,7 +9018,8 @@ export class UIController implements vscode.Disposable {
               .catch(() => {});
           }
           if (meta.authStatus === 'unverified') {
-            this.startAwaitingLoginWatch('antigravity');
+            this.antigravityPanelOnAuthGate = true;
+            this.startAwaitingLoginWatch('antigravity', undefined, 300000, { verifyOnly: true });
             vscode.window.setStatusBarMessage(
               `$(shield) Switched to "${meta.name}" (${meta.email}) · Complete Google verification to unlock quota`,
               5000
@@ -3945,19 +9032,94 @@ export class UIController implements vscode.Disposable {
               .then(undefined, () => {});
             return;
           }
+          if (!targetOnAuthGate) {
+            this.antigravityPanelOnAuthGate = false;
+          }
+          if (respawnStatus === 'hydrated') {
+            const agyTierJump =
+              resolveAntigravityReconnectNeeded(
+                'smart',
+                outgoingPlan,
+                targetPlan,
+                'ok',
+                'ok',
+                false,
+                false
+              );
+            const agyDetailBase = shouldAutoResumeAgy
+              ? 'resuming run after MCP ready'
+              : shouldReconnectUi
+                ? isAuthGateTransition
+                  ? 'session reconnected'
+                  : agyTierJump
+                    ? 'tier & models synced'
+                    : restoreCascadeId
+                      ? 'live swap · chat restored'
+                      : 'zero-kill reconnect'
+                : 'zero-kill live swap';
+            const agyDetail = `${agyDetailBase}${daemonTaskCue}`;
+            this.flashLiveCutCue(
+              'antigravity',
+              meta.name,
+              isAutoFailover && autoFailoverReason
+                ? `${autoFailoverReason} · ${agyDetail}`
+                : agyDetail,
+              isAutoFailover ? 'AUTO-CUT' : 'LIVE CUT',
+              isAutoFailover ? 2600 : 2200
+            );
+          } else if (respawnStatus === 'respawned') {
+            const agyDetail = `chats kept alive${daemonTaskCue}`;
+            this.flashLiveCutCue(
+              'antigravity',
+              meta.name,
+              isAutoFailover && autoFailoverReason
+                ? `${autoFailoverReason} · ${agyDetail}`
+                : agyDetail,
+              isAutoFailover ? 'AUTO-CUT' : 'RECONNECTED',
+              isAutoFailover ? 2600 : 2200
+            );
+          } else if (isAutoFailover) {
+            const agyDetail = 'CLI & next IDE launch ready';
+            this.flashLiveCutCue(
+              'antigravity',
+              meta.name,
+              autoFailoverReason ? `${autoFailoverReason} · ${agyDetail}` : agyDetail,
+              'AUTO-CUT',
+              2600
+            );
+          }
+          const localStoppedBgCount = switchOptions?.localStoppedFiniteBgTasks || 0;
+          if (
+            localStoppedBgCount > 0 &&
+            (respawnStatus === 'hydrated' || respawnStatus === 'respawned')
+          ) {
+            this.notifyStoppedFiniteBackgroundTasks(meta.name, localStoppedBgCount, {
+              acrossWindows: false,
+              alsoResumingChat: shouldAutoResumeAgy
+            });
+          }
           vscode.window.setStatusBarMessage(
-            `$(check) Switched Antigravity to "${meta.name}" (${meta.email}) · ${
+            `$(check) ${isAutoFailover ? 'Auto-cut' : 'Switched'} Antigravity to "${meta.name}" (${meta.email}) · ${
               respawnStatus === 'hydrated'
-                ? 'Session hot-swapped live'
+                ? shouldAutoResumeAgy
+                  ? 'Resuming stopped run after MCPs ready'
+                  : shouldReconnectUi
+                    ? isAuthGateTransition
+                      ? 'Session reconnected cleanly'
+                      : 'Session hot-swapped live'
+                    : 'Hot-swapped live (zero daemon kill)'
                 : respawnStatus === 'respawned'
                   ? 'Daemon respawned cleanly'
                   : 'CLI & next IDE launch ready'
-            }`,
+            }${daemonTaskCue}`,
             4500
           );
           return;
         }
       } else {
+        if (!targetOnAuthGate) {
+          this.antigravityPanelOnAuthGate = false;
+        }
         await this.update(true);
       }
 
@@ -3966,6 +9128,10 @@ export class UIController implements vscode.Disposable {
       });
     } catch (err: any) {
       vscode.window.showErrorMessage(`Failed to switch profile: ${err.message}`);
+    } finally {
+      if (!mismatchRespawnPending) {
+        this.shortenExternalWatcherMute?.(350);
+      }
     }
   }
 
@@ -3976,6 +9142,12 @@ export class UIController implements vscode.Disposable {
 
     if (provider === 'codex') {
       const live = this.codexVault.getLiveSessionInfo();
+      if (!live.email && !live.accountId && !live.hasOAuthCreds) {
+        vscode.window.showWarningMessage(
+          'No active Codex session found. Sign in to Codex first.'
+        );
+        return;
+      }
       const existingCodex = this.codexVault.findMatchingProfile(live);
       const defaultName =
         existingCodex?.name ||
@@ -3998,13 +9170,15 @@ export class UIController implements vscode.Disposable {
       if (!name) return;
 
       try {
-        const meta = this.codexVault.saveCurrentAsProfile(name.trim());
+        const cachedMetric = this.codexQuotaService.getCachedMetric();
+        const activeHealth = (this.codexQuotaService as any).getActiveAuthHealth?.(live);
+        const meta = this.codexVault.saveCurrentAsProfile(
+          name.trim(),
+          cachedMetric,
+          activeHealth || undefined
+        );
         this.clearCodexUnsavedDismissal(meta.accountId, meta.email);
         this.vault.setActiveCodexProfileId(meta.id);
-        const cachedMetric = this.codexQuotaService.getCachedMetric();
-        if (cachedMetric) {
-          this.codexVault.updateProfileCachedQuota(meta.id, cachedMetric);
-        }
         this.codexQuotaService.invalidateCache();
         await this.update(true);
         this.codexQuotaService
@@ -4037,10 +9211,17 @@ export class UIController implements vscode.Disposable {
       (cachedSummary?.email && cachedSummary.email !== 'Unknown'
         ? cachedSummary.email
         : undefined) ||
-      (this.lastFrame?.agy.live.email &&
+      (live.hasOAuthCreds &&
+      this.lastFrame?.agy.live.email &&
       this.lastFrame.agy.live.email !== 'Unknown'
         ? this.lastFrame.agy.live.email
         : undefined);
+    if (!liveEmail && !live.hasOAuthCreds) {
+      vscode.window.showWarningMessage(
+        'No active Antigravity session found. Sign in to Antigravity first.'
+      );
+      return;
+    }
     const existingProfile = liveEmail
       ? this.vault
           .listProfiles()
@@ -4067,7 +9248,13 @@ export class UIController implements vscode.Disposable {
     if (!name) return;
 
     try {
+      const resolvedAuthStatus =
+        live.authStatus ||
+        cachedSummary?.authStatus ||
+        activeHealth?.authStatus ||
+        this.lastFrame?.agy.live.authStatus;
       const liveMetric =
+        !isAntigravityAuthGateStatus(resolvedAuthStatus) &&
         cachedSummary &&
         cachedSummary.groups.length > 0 &&
         quotaMatchesIdentity(cachedSummary.email, liveEmail)
@@ -4075,11 +9262,7 @@ export class UIController implements vscode.Disposable {
           : null;
       const sessionHint: Partial<LiveSessionInfo> = {
         email: liveEmail,
-        authStatus:
-          live.authStatus ||
-          cachedSummary?.authStatus ||
-          activeHealth?.authStatus ||
-          this.lastFrame?.agy.live.authStatus,
+        authStatus: resolvedAuthStatus,
         authErrorCode:
           live.authErrorCode ||
           cachedSummary?.authErrorCode ||
@@ -4139,6 +9322,7 @@ export class UIController implements vscode.Disposable {
 
     if (provider === 'codex') {
       try {
+        this.clearPendingCodexDrain(false);
         this.muteExternalWatcher?.(4000);
         vscode.window.setStatusBarMessage(
           '$(sync~spin) Backing up current Codex session and preparing new login...',
@@ -4173,11 +9357,13 @@ export class UIController implements vscode.Disposable {
         const { backedUpProfile, wasExisting } =
           await this.codexVault.prepareNewLoginAsync({
             deferFileUnlink: false,
-            liveMetric: cachedMetric
+            liveMetric: cachedMetric,
+            authHealthHint: activeHealthBefore || undefined
           });
 
         // Revoke-free process replacement mounts /login without calling OpenAI /oauth/revoke
         await this.codexQuotaService.hotSwapCodexAppServer(null);
+        this.codexPanelOnAuthGate = true;
         this.codexVault.unlinkActiveAuthFileIfPresent?.();
 
         this.codexQuotaService.invalidateCache();
@@ -4193,10 +9379,19 @@ export class UIController implements vscode.Disposable {
         this.codexQuotaService.ensureStdoutObserver?.();
 
         let headsUpCopy: string;
+        const hadPriorCodexSessionOrProfiles = Boolean(
+          liveBefore.email ||
+            liveBefore.accountId ||
+            liveBefore.hasOAuthCreds ||
+            this.codexVault.listProfiles().length > 0
+        );
         if (backedUpProfile && wasExisting) {
           headsUpCopy = `Refreshed "${backedUpProfile.name}" (${backedUpProfile.email}) in your Codex vault. Sign in with your next account in the Codex sidebar or via "codex login".`;
         } else if (backedUpProfile && !wasExisting) {
           headsUpCopy = `Auto-saved "${backedUpProfile.name}" (${backedUpProfile.email}) to your Codex vault. Sign in with your next account in the Codex sidebar or via "codex login".`;
+        } else if (!hadPriorCodexSessionOrProfiles) {
+          headsUpCopy =
+            'Ready to sign in. Sign in with your account in the OpenAI Codex sidebar or via "codex login".';
         } else {
           headsUpCopy =
             'Session cleared. Sign in with your next account in the OpenAI Codex sidebar or via "codex login".';
@@ -4229,7 +9424,8 @@ export class UIController implements vscode.Disposable {
               });
               this.onCliTerminalLaunched?.(term, 'codex');
               term.show();
-              term.sendText('codex login');
+              const invokeCodex = this.resolveCliInvocationToken('codex', resolvedCodex);
+              term.sendText(`${invokeCodex} login`);
             }
           })
           .catch(() => {});
@@ -4327,6 +9523,7 @@ export class UIController implements vscode.Disposable {
       this.onCredentialsMutated?.();
       this.shortenExternalWatcherMute?.(250);
       await this.update(true);
+      this.antigravityPanelOnAuthGate = true;
       this.startAwaitingLoginWatch('antigravity', prevEmail);
 
       await Promise.race([
@@ -4348,10 +9545,18 @@ export class UIController implements vscode.Disposable {
       this.quotaService.invalidate();
 
       let headsUpCopy: string;
+      const hadPriorAgySessionOrProfiles = Boolean(
+        prevEmail ||
+          agyLiveBefore.hasOAuthCreds ||
+          this.vault.listProfiles().length > 0
+      );
       if (backedUpProfile && wasExisting) {
         headsUpCopy = `Refreshed "${backedUpProfile.name}" (${backedUpProfile.email}) in your vault. Sign in with your next account in the Antigravity sidebar.`;
       } else if (backedUpProfile && !wasExisting) {
         headsUpCopy = `Auto-saved "${backedUpProfile.name}" (${backedUpProfile.email}) to your vault so nothing is lost. Sign in with your next account in the Antigravity sidebar.`;
+      } else if (!hadPriorAgySessionOrProfiles) {
+        headsUpCopy =
+          'Ready to sign in. Sign in with your Google account in the Antigravity sidebar.';
       } else {
         headsUpCopy =
           'Session cleared. Sign in with your Google account in the Antigravity sidebar.';
@@ -4369,7 +9574,10 @@ export class UIController implements vscode.Disposable {
     }
   }
 
-  public async handleVerifyAccount(profileId?: string): Promise<void> {
+  public async handleVerifyAccount(
+    profileId?: string,
+    options?: { skipWatchOverride?: boolean }
+  ): Promise<void> {
     const profiles = this.vault.listProfiles();
     const target = profileId
       ? profiles.find((p) => p.id === profileId)
@@ -4392,7 +9600,9 @@ export class UIController implements vscode.Disposable {
         ? this.lastFrame?.agy.live.validationUrl
         : undefined);
 
-    this.startAwaitingLoginWatch('antigravity');
+    if (!options?.skipWatchOverride) {
+      this.startAwaitingLoginWatch('antigravity', undefined, 300000, { verifyOnly: true });
+    }
 
     await Promise.race([
       vscode.commands
@@ -4433,28 +9643,56 @@ export class UIController implements vscode.Disposable {
     isActive: boolean
   ): string {
     const modeLabel = isActive ? 'Active' : 'Switch';
-    if (!cq || !cq.gemini || cq.gemini === '--') {
+    const gWin = resolveAntigravityPoolWindows(cq, 'gemini');
+    if (!cq || gWin.effectivePct === null) {
       return `${modeLabel}  ·  ${planName} Plan`;
     }
 
     const parts: string[] = [modeLabel];
 
-    const gPct = parseInt(cq.gemini, 10);
-    const gReset = cq.geminiReset
-      ? this.quotaService.formatResetCompact(cq.geminiReset)
+    const gReset = gWin.effectiveReset
+      ? this.quotaService.formatResetCompact(gWin.effectiveReset)
       : '';
-    const gSuffix =
-      gReset && Number.isFinite(gPct) && gPct < 100 ? ` (${gReset})` : '';
-    parts.push(`Gemini ${cq.gemini}${gSuffix}`);
+    const gTag =
+      gWin.has5h && gWin.has7d
+        ? gWin.capWindow === '7d'
+          ? '7d cap'
+          : gWin.capWindow === '5h'
+            ? '5h cap'
+            : ''
+        : gWin.has7d && !gWin.has5h
+          ? '7d'
+          : gWin.has5h && !gWin.has7d
+            ? '5h'
+            : '';
+    const gMeta = [gTag, gReset && gWin.effectivePct < 100 ? gReset : '']
+      .filter(Boolean)
+      .join(' · ');
+    parts.push(`Gemini ${gWin.effectiveText}${gMeta ? ` (${gMeta})` : ''}`);
 
-    if (planName !== 'FREE' && cq.claudeGpt && cq.claudeGpt !== '--') {
-      const cPct = parseInt(cq.claudeGpt, 10);
-      const cReset = cq.claudeReset
-        ? this.quotaService.formatResetCompact(cq.claudeReset)
-        : '';
-      const cSuffix =
-        cReset && Number.isFinite(cPct) && cPct < 100 ? ` (${cReset})` : '';
-      parts.push(`Claude ${cq.claudeGpt}${cSuffix}`);
+    if (planName !== 'FREE') {
+      const cWin = resolveAntigravityPoolWindows(cq, 'claude');
+      if (cWin.effectivePct !== null) {
+        const cReset = cWin.effectiveReset
+          ? this.quotaService.formatResetCompact(cWin.effectiveReset)
+          : '';
+        const cTag =
+          cWin.has5h && cWin.has7d
+            ? cWin.capWindow === '7d'
+              ? '7d cap'
+              : cWin.capWindow === '5h'
+                ? '5h cap'
+                : ''
+            : cWin.has7d && !cWin.has5h
+              ? '7d'
+              : cWin.has5h && !cWin.has7d
+                ? '5h'
+                : '';
+        const cMeta = [cTag, cReset && cWin.effectivePct < 100 ? cReset : '']
+          .filter(Boolean)
+          .join(' · ');
+        parts.push(`Claude ${cWin.effectiveText}${cMeta ? ` (${cMeta})` : ''}`);
+      }
     }
 
     if (planName !== 'FREE' && cq.carbon && cq.carbon !== '--' && cq.carbon !== 'incl.') {
@@ -4484,22 +9722,29 @@ export class UIController implements vscode.Disposable {
     isActive: boolean
   ): string {
     const modeLabel = isActive ? 'Active' : 'Switch';
-    if (!cq || !cq.codex5h || cq.codex5h === '--') {
+    const layout = resolveCodexWindowLayout(cq, planName);
+    if (!cq || (!layout.has5h && !layout.has7d)) {
       return `${modeLabel}  ·  ${planName} Plan`;
     }
 
     const parts: string[] = [modeLabel];
 
-    const p5 = parseInt(cq.codex5h, 10);
-    const r5 = cq.codex5hReset || '';
-    const s5 = r5 && Number.isFinite(p5) && p5 < 100 ? ` (${r5})` : '';
-    parts.push(`5h Pool ${cq.codex5h}${s5}`);
+    if (layout.has5h) {
+      const s5 =
+        layout.reset5h && layout.pct5h !== null && layout.pct5h < 100
+          ? ` (${layout.reset5h})`
+          : '';
+      const label5h = layout.singleWindowKind === 'primary' ? 'Primary' : '5h Pool';
+      parts.push(`${label5h} ${layout.text5h}${s5}`);
+    }
 
-    const p7 = parseInt(cq.codex7d || '', 10);
-    const r7 = cq.codex7dReset || '';
-    const s7 = r7 && Number.isFinite(p7) && p7 < 100 ? ` (${r7})` : '';
-    if (cq.codex7d && cq.codex7d !== '--') {
-      parts.push(`7d Weekly ${cq.codex7d}${s7}`);
+    if (layout.has7d) {
+      const s7 =
+        layout.reset7d && layout.pct7d !== null && layout.pct7d < 100
+          ? ` (${layout.reset7d})`
+          : '';
+      const label7d = layout.singleWindowKind === 'daily' ? '24h Pool' : '7d Weekly';
+      parts.push(`${label7d} ${layout.text7d}${s7}`);
     }
 
     if (typeof cq.codexResetCredits === 'number') {
@@ -4604,10 +9849,7 @@ export class UIController implements vscode.Disposable {
     ): Array<vscode.QuickPickItem & { action?: string }> => {
       const rows: Array<vscode.QuickPickItem & { action?: string }> = [];
       if (cached && (cached.gemini !== '--' || cached.claudeGpt !== '--')) {
-        const g5h = cached.gemini5h || cached.gemini || '--';
-        const g5hReset = cached.gemini5hReset || cached.geminiReset;
-        const g7d = cached.gemini7d || cached.gemini || '--';
-        const g7dReset = cached.gemini7dReset;
+        const gWin = resolveAntigravityPoolWindows(cached, 'gemini');
         const geminiModelScope =
           planLabel === 'FREE' ? 'Hydrogen, Flash & Pro' : 'Hydrogen, Neon & Carbon';
 
@@ -4615,29 +9857,66 @@ export class UIController implements vscode.Disposable {
           label: 'GEMINI',
           kind: vscode.QuickPickItemKind.Separator
         });
-        rows.push(
-          this.buildPoolRow('pulse', '5-Hour Fast Pool', g5h, g5hReset, geminiModelScope)
-        );
-        rows.push(
-          this.buildPoolRow('calendar', '7-Day Weekly Pool', g7d, g7dReset, geminiModelScope)
-        );
+        if (gWin.has5h && gWin.has7d) {
+          rows.push(
+            this.buildPoolRow(
+              'pulse',
+              '5-Hour Fast Pool',
+              gWin.text5h,
+              gWin.is5hCappedBy7d ? undefined : gWin.reset5h,
+              gWin.is5hCappedBy7d ? `${geminiModelScope}  ·  Capped by 7d weekly limit` : geminiModelScope
+            )
+          );
+          rows.push(
+            this.buildPoolRow('calendar', '7-Day Weekly Pool', gWin.text7d, gWin.reset7d, geminiModelScope)
+          );
+        } else if (gWin.has7d) {
+          rows.push(
+            this.buildPoolRow('calendar', '7-Day Weekly Pool', gWin.text7d, gWin.reset7d, geminiModelScope)
+          );
+        } else if (gWin.has5h) {
+          rows.push(
+            this.buildPoolRow('pulse', '5-Hour Fast Pool', gWin.text5h, gWin.reset5h, geminiModelScope)
+          );
+        } else {
+          rows.push(
+            this.buildPoolRow('pulse', 'Quota Pool', gWin.effectiveText, gWin.effectiveReset, geminiModelScope)
+          );
+        }
 
         if (planLabel !== 'FREE') {
-          const c5h = cached.claude5h || '--';
-          const c5hReset = cached.claude5hReset;
-          const c7d = cached.claude7d || cached.claudeGpt || '--';
-          const c7dReset = cached.claude7dReset || cached.claudeReset;
+          const cWin = resolveAntigravityPoolWindows(cached, 'claude');
 
           rows.push({
             label: 'CLAUDE & GPT',
             kind: vscode.QuickPickItemKind.Separator
           });
-          rows.push(
-            this.buildPoolRow('pulse', '5-Hour Fast Pool', c5h, c5hReset, 'Opus & Sonnet')
-          );
-          rows.push(
-            this.buildPoolRow('calendar', '7-Day Weekly Pool', c7d, c7dReset, 'Opus & Sonnet')
-          );
+          if (cWin.has5h && cWin.has7d) {
+            rows.push(
+              this.buildPoolRow(
+                'pulse',
+                '5-Hour Fast Pool',
+                cWin.text5h,
+                cWin.is5hCappedBy7d ? undefined : cWin.reset5h,
+                cWin.is5hCappedBy7d ? 'Opus & Sonnet  ·  Capped by 7d weekly limit' : 'Opus & Sonnet'
+              )
+            );
+            rows.push(
+              this.buildPoolRow('calendar', '7-Day Weekly Pool', cWin.text7d, cWin.reset7d, 'Opus & Sonnet')
+            );
+          } else if (cWin.has7d) {
+            rows.push(
+              this.buildPoolRow('calendar', '7-Day Weekly Pool', cWin.text7d, cWin.reset7d, 'Opus & Sonnet')
+            );
+          } else if (cWin.has5h) {
+            rows.push(
+              this.buildPoolRow('pulse', '5-Hour Fast Pool', cWin.text5h, cWin.reset5h, 'Opus & Sonnet')
+            );
+          } else {
+            rows.push(
+              this.buildPoolRow('calendar', 'Quota Pool', cWin.effectiveText, cWin.effectiveReset, 'Opus & Sonnet')
+            );
+          }
 
           if (cached.carbon && cached.carbon !== '--' && cached.carbon !== 'incl.') {
             rows.push({
@@ -4669,7 +9948,10 @@ export class UIController implements vscode.Disposable {
         target.authStatus === 'revoked' || target.authStatus === 'expired';
       let cached = targetNeedsReauth
         ? target.cachedQuota
-        : healExpiredAntigravityMetric(target.cachedQuota);
+        : healExpiredAntigravityMetric(
+            target.cachedQuota,
+            target.planOverride || target.cachedQuota?.plan || null
+          );
       const qp = vscode.window.createQuickPick<vscode.QuickPickItem & { action?: string }>();
       let closed = false;
 
@@ -4695,7 +9977,7 @@ export class UIController implements vscode.Disposable {
           },
           {
             label: `  $(sync) Refresh "${target.name}" usage now`,
-            description: 'Pull live 5h & weekly limits in background without switching',
+            description: 'Pull live quota limits in background without switching',
             action: 'refreshInactive'
           },
           {
@@ -4717,8 +9999,12 @@ export class UIController implements vscode.Disposable {
         void this.quotaService
           .refreshInactiveProfile(target, this.vault, force)
           .then((refreshed) => {
-            const refreshedMetric =
-              targetNeedsReauth ? refreshed : healExpiredAntigravityMetric(refreshed);
+            const refreshedMetric = targetNeedsReauth
+              ? refreshed
+              : healExpiredAntigravityMetric(
+                  refreshed,
+                  target.planOverride || refreshed?.plan || null
+                );
             if (refreshedMetric) {
               cached = refreshedMetric;
               this.scheduleUpdate(60, true);
@@ -4824,6 +10110,9 @@ export class UIController implements vscode.Disposable {
       const items: Array<vscode.QuickPickItem & { action?: string }> = [];
 
       if (validQuota) {
+        const liveAccountHasDualWindow = validQuota.groups.some((g) =>
+          (g.buckets || []).some((b) => b.window === '5h')
+        );
         for (const group of validQuota.groups) {
           const lowerGroup = group.displayName.toLowerCase();
           const isArgon = lowerGroup.includes('argon');
@@ -4858,17 +10147,51 @@ export class UIController implements vscode.Disposable {
                 : 0
           );
 
+          const hasEnabledBucket = orderedBuckets.some((b) => !b.disabled);
+          const groupHasActive5h = orderedBuckets.some(
+            (b) => b.window === '5h' && !b.disabled && percentFromFraction(b.remainingFraction) !== null
+          );
+          const groupWeeklyBucket =
+            orderedBuckets.find((b) => b.window === 'weekly') ||
+            orderedBuckets.find((b) => b.window !== '5h');
+          const groupWeeklyDepleted =
+            Boolean(groupWeeklyBucket && !groupWeeklyBucket.disabled) &&
+            percentFromFraction(groupWeeklyBucket?.remainingFraction) === 0;
+          const groupModelScope = isExtraPool
+            ? `${planTier === 'ULTRA' ? 'Ultra' : 'Pro'} allowance`
+            : isClaudeGpt
+              ? 'Opus & Sonnet'
+              : planTier === 'FREE'
+                ? 'Hydrogen, Flash & Pro'
+                : 'Hydrogen, Neon & Carbon';
+          if (
+            !isExtraPool &&
+            !groupHasActive5h &&
+            groupWeeklyDepleted &&
+            (orderedBuckets.some((b) => b.window === '5h') ||
+              (planTier !== 'FREE' && liveAccountHasDualWindow))
+          ) {
+            items.push(
+              this.buildPoolRow(
+                'pulse',
+                '5-Hour Fast Pool',
+                '0%',
+                undefined,
+                `${groupModelScope}  ·  Capped by 7d weekly limit`
+              )
+            );
+          }
           for (const bucket of orderedBuckets) {
+            if (bucket.disabled && hasEnabledBucket) {
+              continue;
+            }
             const is5h = bucket.window === '5h';
+            if (is5h && groupWeeklyDepleted && percentFromFraction(bucket.remainingFraction) === null) {
+              continue;
+            }
             const windowTitle = is5h ? '5-Hour Fast Pool' : '7-Day Weekly Pool';
             const icon = isExtraPool ? 'flame' : is5h ? 'pulse' : 'calendar';
-            const modelScope = isExtraPool
-              ? `${planTier === 'ULTRA' ? 'Ultra' : 'Pro'} allowance`
-              : isClaudeGpt
-                ? 'Opus & Sonnet'
-                : planTier === 'FREE'
-                  ? 'Hydrogen, Flash & Pro'
-                  : 'Hydrogen, Neon & Carbon';
+            const modelScope = groupModelScope;
 
             if (bucket.disabled) {
               items.push(
@@ -4906,7 +10229,7 @@ export class UIController implements vscode.Disposable {
           ...buildCachedAntigravityRows(
             activeNeedsReauth
               ? activeProf.cachedQuota
-              : healExpiredAntigravityMetric(activeProf.cachedQuota),
+              : healExpiredAntigravityMetric(activeProf.cachedQuota, planTier),
             planTier,
             'No usage snapshot recorded'
           )
@@ -4917,7 +10240,7 @@ export class UIController implements vscode.Disposable {
             ? '  $(sync~spin) Querying local Antigravity daemon...'
             : '  $(info) No active quota reported by daemon',
           description: syncing
-            ? 'Pulling live 5h & weekly windows'
+            ? 'Pulling live quota windows'
             : 'Click Refresh below once Antigravity finishes syncing'
         });
       }
@@ -4968,8 +10291,9 @@ export class UIController implements vscode.Disposable {
               currentQuota,
               activeProf.planOverride
             );
-            this.vault.updateProfileCachedQuota(activeProf.id, parsed);
-            activeProf.cachedQuota = parsed;
+            if (this.writeAntigravityCachedQuotaIfFresher(activeProf, parsed)) {
+              activeProf.cachedQuota = parsed;
+            }
             this.scheduleUpdate(60, true);
           }
         })
@@ -5018,33 +10342,56 @@ export class UIController implements vscode.Disposable {
     cached: CachedQuotaMetric | null | undefined,
     planLabel: string
   ): Array<vscode.QuickPickItem & { action?: string }> {
+    const layout = resolveCodexWindowLayout(cached, planLabel);
     const rows: Array<vscode.QuickPickItem & { action?: string }> = [
       {
         label: 'OPENAI CODEX RATE WINDOWS',
         kind: vscode.QuickPickItemKind.Separator
-      },
-      this.buildPoolRow(
-        'pulse',
-        '5-Hour Primary Pool',
-        cached?.codex5h || '--',
-        cached?.codex5hReset,
-        'GPT-5.4 / Codex Agent',
-        undefined,
-        true
-      )
+      }
     ];
 
-    const isFreeSingleWindow =
-      planLabel === 'FREE' &&
-      Boolean(cached?.codex5h && cached.codex5h !== '--') &&
-      (!cached?.codex7d || cached.codex7d === '--');
-    if (!isFreeSingleWindow) {
+    if (!layout.has5h && layout.has7d) {
+      const isDaily = layout.singleWindowKind === 'daily';
       rows.push(
         this.buildPoolRow(
           'calendar',
+          isDaily ? '24-Hour Pool' : '7-Day Weekly Pool',
+          layout.text7d,
+          layout.reset7d,
+          isDaily ? 'Daily Codex allowance' : 'Weekly Codex allowance',
+          undefined,
+          true
+        )
+      );
+    } else if (layout.has5h && !layout.has7d) {
+      const isPrimary = layout.singleWindowKind === 'primary';
+      rows.push(
+        this.buildPoolRow(
+          'pulse',
+          isPrimary ? 'Primary Allowance Pool' : '5-Hour Primary Pool',
+          layout.text5h,
+          layout.reset5h,
+          'GPT-5.4 / Codex Agent',
+          undefined,
+          true
+        )
+      );
+    } else {
+      rows.push(
+        this.buildPoolRow(
+          'pulse',
+          '5-Hour Primary Pool',
+          layout.text5h,
+          layout.reset5h,
+          'GPT-5.4 / Codex Agent',
+          undefined,
+          true
+        ),
+        this.buildPoolRow(
+          'calendar',
           '7-Day Weekly Pool',
-          cached?.codex7d || '--',
-          cached?.codex7dReset,
+          layout.text7d,
+          layout.reset7d,
           'Weekly Codex allowance',
           undefined,
           true
@@ -5052,10 +10399,7 @@ export class UIController implements vscode.Disposable {
       );
     }
 
-    const hasCodexPools = Boolean(
-      (cached?.codex5h && cached.codex5h !== '--') ||
-        (cached?.codex7d && cached.codex7d !== '--')
-    );
+    const hasCodexPools = layout.has5h || layout.has7d;
     if (cached?.codexCodeReview && cached.codexCodeReview !== '--') {
       rows.push(
         this.buildPoolRow(
@@ -5068,7 +10412,12 @@ export class UIController implements vscode.Disposable {
           true
         )
       );
-    } else if (planLabel !== 'FREE' && planLabel !== 'API_KEY' && hasCodexPools) {
+    } else if (
+      planLabel !== 'FREE' &&
+      planLabel !== 'GO' &&
+      planLabel !== 'API_KEY' &&
+      hasCodexPools
+    ) {
       rows.push({
         label: '  $(git-pull-request) Code Review Pool           [ Included ]',
         description: 'PR review allowance · On demand'
@@ -5347,8 +10696,29 @@ export class UIController implements vscode.Disposable {
       const agyProfiles = this.vault.listProfiles();
       const agyLive = await this.vault.getLiveSessionInfoAsync();
       const agyState = this.vault.getState();
+      const agyActiveRefresh = async () => {
+        const summary = await this.quotaService.getQuotaSummary(true);
+        const summaryHasNoGroups =
+          !summary ||
+          (typeof summary === 'object' &&
+            Array.isArray(summary.groups) &&
+            summary.groups.length === 0 &&
+            !isAntigravityAuthGateStatus(summary.authStatus));
+        if (
+          summaryHasNoGroups &&
+          typeof (this.quotaService as any).probeActiveAccountHealth === 'function'
+        ) {
+          await (this.quotaService as any)
+            .probeActiveAccountHealth(
+              this.vault,
+              agyLive.email,
+              agyState.activeProfileId
+            )
+            .catch(() => null);
+        }
+      };
       tasks.push(
-        this.quotaService.getQuotaSummary(true),
+        agyActiveRefresh(),
         this.quotaService.refreshAllInactiveProfiles(
           agyProfiles,
           agyLive.email,
@@ -5545,7 +10915,11 @@ export class UIController implements vscode.Disposable {
     if (confirm !== 'Delete Profile') return;
 
     if (provider === 'codex') {
+      if (this.pendingCodexDrain?.targetProfileId === target.id) {
+        this.clearPendingCodexDrain(false);
+      }
       this.codexVault.deleteProfile(target.id);
+      this.pruneProfileFromFailoverRailSafe('codex', target.id);
       cleanupProfileCliHome('codex', target.id);
       if (this.vault.getState().activeCodexProfileId === target.id) {
         this.vault.setActiveCodexProfileId(null);
@@ -5567,10 +10941,19 @@ export class UIController implements vscode.Disposable {
       this.notifiedReauthKeys.delete(`codex:${target.id}`);
       this.notifiedReauthRecoveryKeys.delete(`codex:${target.id}`);
       this.claimedTerminals.delete(this.claimedTerminalKey('codex', target.id));
+      for (const [term, info] of Array.from(this.launchedCliTerminals.entries())) {
+        if (info.provider === 'codex' && info.profileId === target.id) {
+          this.launchedCliTerminals.delete(term);
+        }
+      }
       this.persistPromptedUnsavedState();
       this.codexQuotaService.invalidateCache();
     } else {
+      if (this.pendingAntigravityDrain?.targetProfileId === target.id) {
+        this.clearPendingAntigravityDrain(false);
+      }
       this.vault.deleteProfile(target.id);
+      this.pruneProfileFromFailoverRailSafe('antigravity', target.id);
       cleanupProfileCliHome('antigravity', target.id);
       if (this.cliAntigravityProfileId === target.id) {
         this.cliAntigravityProfileId = null;
@@ -5583,6 +10966,11 @@ export class UIController implements vscode.Disposable {
       this.notifiedReauthKeys.delete(`antigravity:${target.id}`);
       this.notifiedReauthRecoveryKeys.delete(`antigravity:${target.id}`);
       this.claimedTerminals.delete(this.claimedTerminalKey('antigravity', target.id));
+      for (const [term, info] of Array.from(this.launchedCliTerminals.entries())) {
+        if (info.provider === 'antigravity' && info.profileId === target.id) {
+          this.launchedCliTerminals.delete(term);
+        }
+      }
       this.persistPromptedUnsavedState();
       this.quotaService.invalidate();
     }
@@ -5596,8 +10984,1206 @@ export class UIController implements vscode.Disposable {
     return str.substring(0, maxLen - 1) + '…';
   }
 
+  private clearLiveCutCue(): void {
+    if (this.liveCutTimer) {
+      clearTimeout(this.liveCutTimer);
+      this.liveCutTimer = null;
+    }
+    if (this.liveCutResolve) {
+      const resolve = this.liveCutResolve;
+      this.liveCutResolve = null;
+      resolve();
+    }
+  }
+
+  private getFailoverThresholdPct(): number {
+    const raw = vscode.workspace
+      ?.getConfiguration?.('charlier')
+      ?.get<number>('autoFailoverThreshold', FAILOVER_DEFAULT_THRESHOLD_PCT);
+    return clampFailoverThreshold(raw);
+  }
+
+  private getFailoverRailSafe(provider: ActiveProviderId): FailoverRailConfig {
+    if (typeof (this.vault as any).getFailoverRail === 'function') {
+      return (this.vault as any).getFailoverRail(provider);
+    }
+    const entry = this.vault.getState?.()?.failoverRail?.[provider];
+    return {
+      enabled: Boolean(entry?.enabled),
+      queue: Array.isArray(entry?.queue) ? [...entry.queue] : []
+    };
+  }
+
+  private setFailoverRailSafe(
+    provider: ActiveProviderId,
+    rail: FailoverRailConfig
+  ): FailoverRailConfig {
+    if (typeof (this.vault as any).setFailoverRail === 'function') {
+      return (this.vault as any).setFailoverRail(provider, rail);
+    }
+    const normalized: FailoverRailConfig = {
+      enabled: Boolean(rail.enabled),
+      queue: Array.from(new Set(rail.queue.filter(Boolean)))
+    };
+    this.vault.saveState?.({
+      failoverRail: { [provider]: normalized },
+      lastUpdated: Date.now()
+    });
+    return normalized;
+  }
+
+  private pruneProfileFromFailoverRailSafe(
+    provider: ActiveProviderId,
+    profileId: string
+  ): boolean {
+    if (typeof (this.vault as any).pruneProfileFromFailoverRail === 'function') {
+      return (this.vault as any).pruneProfileFromFailoverRail(provider, profileId);
+    }
+    const current = this.getFailoverRailSafe(provider);
+    if (!current.queue.includes(profileId)) return false;
+    this.setFailoverRailSafe(provider, {
+      enabled: current.enabled,
+      queue: current.queue.filter((id) => id !== profileId)
+    });
+    return true;
+  }
+
+  private isFailoverRailArmed(provider: ActiveProviderId): boolean {
+    const rail = this.getFailoverRailSafe(provider);
+    return rail.enabled && rail.queue.length > 0;
+  }
+
+  private onProfileBecameActiveInIde(
+    provider: ActiveProviderId,
+    profileId: string
+  ): void {
+    // Slide remaining queued successors up (#2 -> #1) without ever re-queuing the outgoing profile,
+    // and clear pool deltas so outgoing readings cannot bleed into the incoming profile baseline.
+    this.pruneProfileFromFailoverRailSafe(provider, profileId);
+    delete this.lastObservedFailoverPools[provider];
+  }
+
+  private resolveFailoverContext(provider: ActiveProviderId): {
+    profiles: ProfileMetadata[];
+    activeProfile: ProfileMetadata | null;
+    activeEmail: string | null;
+    activePlan: string | null;
+    activeAuthMode: 'chatgpt' | 'apikey' | null;
+    activeAuthStatus: import('./types').AuthHealthStatus | undefined;
+    identityKey: string;
+  } {
+    if (provider === 'codex') {
+      const profiles = this.codexVault.listProfiles();
+      const live = this.codexVault.getLiveSessionInfo?.() || null;
+      const matched = live ? this.codexVault.findMatchingProfile?.(live) || null : null;
+      const state = this.vault.getState?.();
+      const activeProfile =
+        matched ||
+        (state?.activeCodexProfileId
+          ? profiles.find((p) => p.id === state.activeCodexProfileId) || null
+          : null);
+      const cachedMetric = this.codexQuotaService.getCachedMetric?.() || null;
+      const authHealth = (this.codexQuotaService as any).getActiveAuthHealth?.(live);
+      const activeAuthStatus = resolveEffectiveAuthStatus(
+        activeProfile?.authStatus,
+        live?.authStatus,
+        authHealth?.authStatus
+      );
+      const activeAuthMode = activeProfile?.authMode || live?.authMode || null;
+      const activePlan =
+        activeProfile?.planOverride ||
+        cachedMetric?.plan ||
+        activeProfile?.cachedQuota?.plan ||
+        live?.planTier ||
+        (activeAuthMode === 'apikey' ? 'API_KEY' : null);
+      const activeEmail = activeProfile?.email || live?.email || null;
+      const identityKey =
+        activeProfile?.id ||
+        (live?.accountId || live?.email || '').trim().toLowerCase();
+      return {
+        profiles,
+        activeProfile,
+        activeEmail,
+        activePlan,
+        activeAuthMode,
+        activeAuthStatus,
+        identityKey
+      };
+    }
+
+    const profiles = this.vault.listProfiles();
+    const state = this.vault.getState?.();
+    const live = this.vault.getLiveSessionInfo?.() || this.lastFrame?.agy.live || null;
+    const cachedSummary = this.quotaService.getCachedSummary?.() || null;
+    const liveEmail =
+      (live?.email && live.email !== 'Unknown' ? live.email : null) ||
+      (cachedSummary?.email && cachedSummary.email !== 'Unknown' ? cachedSummary.email : null);
+    let activeProfile = liveEmail
+      ? profiles.find((p) => p.email?.toLowerCase() === liveEmail.toLowerCase()) || null
+      : null;
+    if (!activeProfile && state?.activeProfileId) {
+      activeProfile = profiles.find((p) => p.id === state.activeProfileId) || null;
+    }
+    const activeEmail = activeProfile?.email || liveEmail;
+    const authHealth = (this.quotaService as any).getActiveAuthHealth?.(activeEmail);
+    const summaryMatches =
+      cachedSummary &&
+      (!cachedSummary.email || !activeEmail || quotaMatchesIdentity(cachedSummary.email, activeEmail));
+    const activeAuthStatus = resolveEffectiveAuthStatus(
+      activeProfile?.authStatus,
+      live?.authStatus,
+      summaryMatches ? cachedSummary?.authStatus : undefined,
+      authHealth?.authStatus
+    );
+    const activePlan =
+      activeProfile?.planOverride ||
+      (summaryMatches ? cachedSummary?.planTier : null) ||
+      activeProfile?.cachedQuota?.plan ||
+      null;
+    const identityKey =
+      activeProfile?.id || (activeEmail || '').trim().toLowerCase();
+    return {
+      profiles,
+      activeProfile,
+      activeEmail,
+      activePlan,
+      activeAuthMode: null,
+      activeAuthStatus,
+      identityKey
+    };
+  }
+
+  public async handleToggleFailoverEnabled(
+    providerOverride?: ActiveProviderId
+  ): Promise<void> {
+    const provider = providerOverride || this.selectedProvider;
+    const ctx = this.resolveFailoverContext(provider);
+    const current = this.getFailoverRailSafe(provider);
+    const sanitizedQueue = sanitizeFailoverRailQueue({
+      rawQueue: current.queue,
+      profiles: ctx.profiles,
+      activeProfileId: ctx.activeProfile?.id || null
+    });
+    const nextEnabled = !current.enabled;
+    this.setFailoverRailSafe(provider, {
+      enabled: nextEnabled,
+      queue: sanitizedQueue
+    });
+    if (
+      provider === 'codex' &&
+      !nextEnabled &&
+      this.pendingCodexDrain?.isAutoFailover &&
+      !this.pendingCodexDrain.isTestCut
+    ) {
+      this.clearPendingCodexDrain(false);
+    } else if (
+      provider === 'antigravity' &&
+      !nextEnabled &&
+      this.pendingAntigravityDrain?.isAutoFailover &&
+      !this.pendingAntigravityDrain.isTestCut
+    ) {
+      this.clearPendingAntigravityDrain(false);
+    }
+    await this.update(true);
+    const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
+    const floor = this.getFailoverThresholdPct();
+    vscode.window.setStatusBarMessage(
+      nextEnabled
+        ? `$(pass) Autopilot Relay armed for ${providerTitle} (<=${floor}%)`
+        : `$(circle-slash) Autopilot Relay paused for ${providerTitle}`,
+      3500
+    );
+  }
+
+  public async handleToggleFailoverProfile(
+    provider: ActiveProviderId,
+    profileId: string
+  ): Promise<void> {
+    const ctx = this.resolveFailoverContext(provider);
+    const current = this.getFailoverRailSafe(provider);
+    const sanitizedQueue = sanitizeFailoverRailQueue({
+      rawQueue: current.queue,
+      profiles: ctx.profiles,
+      activeProfileId: ctx.activeProfile?.id || null
+    });
+
+    if (sanitizedQueue.includes(profileId)) {
+      const nextQueue = sanitizedQueue.filter((id) => id !== profileId);
+      const nextEnabled = nextQueue.length > 0 ? current.enabled : false;
+      this.setFailoverRailSafe(provider, {
+        enabled: nextEnabled,
+        queue: nextQueue
+      });
+      if (
+        provider === 'codex' &&
+        this.pendingCodexDrain?.isAutoFailover &&
+        !this.pendingCodexDrain.isTestCut &&
+        (!nextEnabled || this.pendingCodexDrain.targetProfileId === profileId)
+      ) {
+        this.clearPendingCodexDrain(false);
+      } else if (
+        provider === 'antigravity' &&
+        this.pendingAntigravityDrain?.isAutoFailover &&
+        !this.pendingAntigravityDrain.isTestCut &&
+        (!nextEnabled || this.pendingAntigravityDrain.targetProfileId === profileId)
+      ) {
+        this.clearPendingAntigravityDrain(false);
+      }
+      await this.update(true);
+      return;
+    }
+
+    const candidate = ctx.profiles.find((p) => p.id === profileId);
+    if (!candidate) return;
+
+    const claimedIds = this.getClaimedProfileIds(provider);
+    const eligibility = isProfileEligibleForFailoverRail({
+      provider,
+      activeProfile: ctx.activeProfile,
+      activePlan: ctx.activePlan,
+      activeAuthMode: ctx.activeAuthMode,
+      candidate,
+      claimedProfileIds: claimedIds
+    });
+    if (!eligibility.eligible) {
+      vscode.window.showInformationMessage(
+        eligibility.reason ||
+          `"${candidate.name}" cannot be added to the Relay Rail for this session.`
+      );
+      return;
+    }
+
+    const nextQueue = [...sanitizedQueue, profileId];
+    // Auto-arm on first successor added so setup stays 1-click.
+    const nextEnabled = sanitizedQueue.length === 0 ? true : current.enabled;
+    this.setFailoverRailSafe(provider, {
+      enabled: nextEnabled,
+      queue: nextQueue
+    });
+    await this.update(true);
+  }
+
+  public async handleMoveFailoverProfile(
+    provider: ActiveProviderId,
+    profileId: string,
+    direction: 'up' | 'down'
+  ): Promise<void> {
+    const ctx = this.resolveFailoverContext(provider);
+    const current = this.getFailoverRailSafe(provider);
+    const queue = sanitizeFailoverRailQueue({
+      rawQueue: current.queue,
+      profiles: ctx.profiles,
+      activeProfileId: ctx.activeProfile?.id || null
+    });
+    const idx = queue.indexOf(profileId);
+    if (idx < 0) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= queue.length) return;
+    const swapped = [...queue];
+    [swapped[idx], swapped[targetIdx]] = [swapped[targetIdx], swapped[idx]];
+    this.setFailoverRailSafe(provider, {
+      enabled: current.enabled,
+      queue: swapped
+    });
+    await this.update(true);
+  }
+
+  public async handleClearFailoverRail(
+    providerOverride?: ActiveProviderId
+  ): Promise<void> {
+    const provider = providerOverride || this.selectedProvider;
+    this.setFailoverRailSafe(provider, { enabled: false, queue: [] });
+    if (
+      provider === 'codex' &&
+      this.pendingCodexDrain?.isAutoFailover &&
+      !this.pendingCodexDrain.isTestCut
+    ) {
+      this.clearPendingCodexDrain(false);
+    } else if (
+      provider === 'antigravity' &&
+      this.pendingAntigravityDrain?.isAutoFailover &&
+      !this.pendingAntigravityDrain.isTestCut
+    ) {
+      this.clearPendingAntigravityDrain(false);
+    }
+    await this.update(true);
+    const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
+    vscode.window.setStatusBarMessage(
+      `$(clear-all) Cleared ${providerTitle} Autopilot Relay Rail`,
+      3000
+    );
+  }
+
+  public async evaluateAutoFailover(
+    provider: ActiveProviderId,
+    options?: {
+      forceTest?: boolean;
+      forceTestMode?: 'cutoff' | 'drain';
+      forceDepletedTrigger?: FailoverDepletionTrigger;
+      usageLimitThreadId?: string;
+      isGoalUsageLimited?: boolean;
+      liveMetrics?: CachedQuotaMetric | null;
+      liveSummary?: QuotaSummary | null;
+      now?: number;
+    }
+  ): Promise<{
+    triggered: boolean;
+    switchedToId?: string;
+    queuedForBoundary?: boolean;
+    reason?: string;
+    skippedReason?: string;
+  }> {
+    if (this.disposed) {
+      return { triggered: false, skippedReason: 'disposed' };
+    }
+    if (this.switchesInFlight.has(provider) || this.failoverInFlight.has(provider)) {
+      return { triggered: false, skippedReason: 'in-flight' };
+    }
+    if (
+      (provider === 'codex' && this.codexQuotaService.getPendingExternalAuthSync?.()) ||
+      (provider === 'antigravity' && this.pendingAntigravityExternalSync)
+    ) {
+      // Never evaluate Autopilot failover (even in Relay test) against newly-on-disk Account B
+      // while this window is still draining outgoing Account A's active turn before syncing onto B.
+      return { triggered: false, skippedReason: 'external-sync-pending' };
+    }
+    if (
+      provider === 'codex' &&
+      this.pendingCodexDrain &&
+      !options?.forceTest &&
+      !options?.forceDepletedTrigger
+    ) {
+      return { triggered: false, skippedReason: 'drain-queued' };
+    }
+    if (provider === 'codex' && this.pendingCodexDrain && options?.forceTest) {
+      if (!this.pendingCodexDrain.isTestCut) {
+        return { triggered: false, skippedReason: 'drain-queued' };
+      }
+      if (options.forceTestMode !== 'cutoff') {
+        const queuedId = this.pendingCodexDrain.targetProfileId;
+        await this.handleCutNowCodex();
+        return { triggered: true, switchedToId: queuedId, reason: 'relay test cut' };
+      }
+      this.clearPendingCodexDrain(false);
+    }
+    if (provider === 'antigravity' && this.pendingAntigravityDrain && options?.forceTest) {
+      if (!this.pendingAntigravityDrain.isTestCut) {
+        return { triggered: false, skippedReason: 'drain-queued' };
+      }
+      if (options.forceTestMode !== 'cutoff') {
+        const queuedId = this.pendingAntigravityDrain.targetProfileId;
+        await this.handleCutNowAntigravity();
+        return { triggered: true, switchedToId: queuedId, reason: 'relay test cut' };
+      }
+      this.clearPendingAntigravityDrain(false);
+    }
+    if (!options?.forceTest && this.isAwaitingNewLogin()) {
+      return { triggered: false, skippedReason: 'awaiting-login' };
+    }
+
+    const ctx = this.resolveFailoverContext(provider);
+    const thresholdPct = this.getFailoverThresholdPct();
+    const liveSummary =
+      provider === 'antigravity'
+        ? options?.liveSummary ?? this.quotaService.getCachedSummary?.() ?? null
+        : null;
+    let liveMetrics: CachedQuotaMetric | null = options?.liveMetrics ?? null;
+    if (!liveMetrics && provider === 'codex') {
+      liveMetrics = this.codexQuotaService.getCachedMetric?.() ?? null;
+    } else if (
+      !liveMetrics &&
+      provider === 'antigravity' &&
+      liveSummary &&
+      liveSummary.groups?.length > 0 &&
+      (!liveSummary.email ||
+        !ctx.activeEmail ||
+        quotaMatchesIdentity(liveSummary.email, ctx.activeEmail))
+    ) {
+      liveMetrics = healExpiredAntigravityMetric(
+        this.quotaService.parseMetrics(liveSummary, ctx.activeProfile?.planOverride)
+      ) || null;
+    }
+
+    const snapshot = resolveFailoverPoolSnapshot({
+      provider,
+      activeProfile: ctx.activeProfile,
+      activeEmail: ctx.activeEmail,
+      activeAuthStatus: ctx.activeAuthStatus ?? null,
+      activeAuthMode: ctx.activeAuthMode,
+      liveMetrics,
+      liveSummary,
+      normalizeCodexMetric: (m, authMode) =>
+        codexMetricForDisplay(healExpiredCodexMetric(m), authMode)
+    });
+
+    let trigger: FailoverDepletionTrigger | null = options?.forceDepletedTrigger ?? null;
+    if (!options?.forceTest && !trigger) {
+      if (ctx.identityKey && Object.keys(snapshot.pools).length > 0) {
+        const prevEntry = this.lastObservedFailoverPools[provider];
+        if (prevEntry && prevEntry.identityKey === ctx.identityKey) {
+          trigger = detectFailoverDepletionTrigger({
+            thresholdPct,
+            previousPools: prevEntry.pools,
+            currentSnapshot: snapshot
+          });
+        }
+        this.lastObservedFailoverPools[provider] = {
+          identityKey: ctx.identityKey,
+          pools: {
+            ...(prevEntry?.identityKey === ctx.identityKey ? prevEntry.pools : {}),
+            ...snapshot.pools
+          }
+        };
+      }
+      if (!trigger) {
+        return { triggered: false, skippedReason: 'no-trigger' };
+      }
+    }
+
+    // If an Antigravity drain is already queued, stay queued on `> 0%` ticks, but allow a
+    // hard `0%` tick (`trigger.currPct === 0` or `forceDepletedTrigger`) to escalate right
+    // away so a long-running chat / `/goal` that hits 0% cuts and auto-resumes immediately.
+    if (
+      provider === 'antigravity' &&
+      this.pendingAntigravityDrain &&
+      !options?.forceTest &&
+      !options?.forceDepletedTrigger &&
+      trigger?.currPct !== 0
+    ) {
+      return { triggered: false, skippedReason: 'drain-queued' };
+    }
+
+    const rail = this.getFailoverRailSafe(provider);
+    const sanitizedQueue = sanitizeFailoverRailQueue({
+      rawQueue: rail.queue,
+      profiles: ctx.profiles,
+      activeProfileId: ctx.activeProfile?.id || null
+    });
+    if (!options?.forceTest && !rail.enabled) {
+      if (provider === 'codex') {
+        this.pendingCodexUsageLimitChats.clear();
+        this.pendingCodexUsageLimitGoals.clear();
+        this.pendingCodexUsageLimitAt = 0;
+      }
+      return { triggered: false, skippedReason: 'disabled' };
+    }
+    if (sanitizedQueue.length === 0) {
+      if (provider === 'codex' && !options?.forceTest) {
+        this.pendingCodexUsageLimitChats.clear();
+        this.pendingCodexUsageLimitGoals.clear();
+        this.pendingCodexUsageLimitAt = 0;
+      }
+      return { triggered: false, skippedReason: 'empty-queue' };
+    }
+
+    const now = options?.now ?? Date.now();
+    const isHardZeroEmergency = Boolean(
+      !options?.forceTest &&
+        (options?.forceDepletedTrigger || trigger?.currPct === 0)
+    );
+    if (!options?.forceTest) {
+      const sameLocalOrigin =
+        !isHardZeroEmergency ||
+        !ctx.activeProfile?.id ||
+        this.lastAutoFailoverFromProfileId[provider] === ctx.activeProfile.id;
+      if (sameLocalOrigin && now - this.lastAutoFailoverAt[provider] < FAILOVER_COOLDOWN_MS) {
+        return { triggered: false, skippedReason: 'cooldown' };
+      }
+      const recentStamp = readRecentFailoverStamp(provider);
+      const sameStampOrigin =
+        !isHardZeroEmergency ||
+        !ctx.activeProfile?.id ||
+        !recentStamp?.fromProfileId ||
+        recentStamp.fromProfileId === ctx.activeProfile.id;
+      if (recentStamp && sameStampOrigin && now - recentStamp.completedAt < FAILOVER_COOLDOWN_MS) {
+        return { triggered: false, skippedReason: 'cross-window-cooldown' };
+      }
+      if (!options?.forceDepletedTrigger && trigger?.currPct !== 0) {
+        const foreignLease = readForeignDrainLease(
+          provider,
+          this.failoverWindowId,
+          ctx.activeProfile?.id || null,
+          now
+        );
+        if (foreignLease) {
+          return { triggered: false, skippedReason: 'sibling-window-draining' };
+        }
+      }
+    }
+
+    this.failoverInFlight.add(provider);
+    let lock: FailoverLockPayload | null = null;
+    try {
+      lock = acquireFailoverLock(
+        provider,
+        {
+          windowId: this.failoverWindowId,
+          fromProfileId: ctx.activeProfile?.id || null
+        },
+        now
+      );
+      if (!lock) {
+        return { triggered: false, skippedReason: 'locked-by-sibling-window' };
+      }
+
+      if (!options?.forceTest) {
+        const postLockStamp = readRecentFailoverStamp(provider);
+        const samePostLockOrigin =
+          !isHardZeroEmergency ||
+          !ctx.activeProfile?.id ||
+          !postLockStamp?.fromProfileId ||
+          postLockStamp.fromProfileId === ctx.activeProfile.id;
+        if (
+          postLockStamp &&
+          samePostLockOrigin &&
+          Date.now() - postLockStamp.completedAt < FAILOVER_COOLDOWN_MS
+        ) {
+          return { triggered: false, skippedReason: 'cross-window-cooldown' };
+        }
+      }
+
+      const claimedIds = this.getClaimedProfileIds(provider);
+      let selectedTarget: ProfileMetadata | null = null;
+
+      for (const candId of sanitizedQueue) {
+        const freshList =
+          provider === 'codex'
+            ? this.codexVault.listProfiles()
+            : this.vault.listProfiles();
+        const candidate = freshList.find((p) => p.id === candId);
+        if (!candidate) continue;
+
+        const elig = isProfileEligibleForFailoverRail({
+          provider,
+          activeProfile: ctx.activeProfile,
+          activePlan: ctx.activePlan,
+          activeAuthMode: ctx.activeAuthMode,
+          candidate,
+          claimedProfileIds: claimedIds
+        });
+        if (!elig.eligible) continue;
+
+        const checkHealth = (prof: ProfileMetadata) =>
+          isStandbyHealthyForFailover({
+            provider,
+            candidate: prof,
+            thresholdPct,
+            triggeredPoolKey: trigger?.poolKey ?? null,
+            metricOverride:
+              provider === 'antigravity'
+                ? healExpiredAntigravityMetric(
+                    prof.cachedQuota,
+                    prof.planOverride || prof.cachedQuota?.plan || null
+                  )
+                : undefined,
+            normalizeCodexMetric: (m, authMode) =>
+              codexMetricForDisplay(healExpiredCodexMetric(m), authMode)
+          });
+
+        const cachedHealth = checkHealth(candidate);
+        const updatedAt = candidate.cachedQuota?.updatedAt || 0;
+        const isStaleSnapshot = updatedAt <= 0 || now - updatedAt > 90_000;
+
+        if (cachedHealth === 'depleted' && !isStaleSnapshot && !elig.sharedCliWarning) {
+          continue;
+        }
+
+        const needsPreFlightProbe =
+          cachedHealth === 'unknown' || isStaleSnapshot || Boolean(elig.sharedCliWarning);
+
+        if (!needsPreFlightProbe && cachedHealth === 'healthy') {
+          selectedTarget = candidate;
+          break;
+        }
+
+        let probeTimer: NodeJS.Timeout | null = null;
+        const probeTimeout = new Promise<null>((resolve) => {
+          probeTimer = setTimeout(() => resolve(null), 3500);
+          (probeTimer as any)?.unref?.();
+        });
+        const probeTask =
+          provider === 'codex'
+            ? typeof this.codexQuotaService.refreshProfileQuota === 'function'
+              ? this.codexQuotaService
+                  .refreshProfileQuota(candidate.id, this.codexVault, false)
+                  .catch(() => null)
+              : Promise.resolve(null)
+            : typeof this.quotaService.refreshInactiveProfile === 'function'
+              ? this.quotaService
+                  .refreshInactiveProfile(candidate, this.vault, true)
+                  .catch(() => null)
+              : Promise.resolve(null);
+
+        try {
+          await Promise.race([probeTask, probeTimeout]);
+        } finally {
+          if (probeTimer) {
+            clearTimeout(probeTimer);
+            probeTimer = null;
+          }
+        }
+        if (this.disposed) {
+          return { triggered: false, skippedReason: 'disposed' };
+        }
+
+        const refreshed =
+          (provider === 'codex'
+            ? this.codexVault.listProfiles()
+            : this.vault.listProfiles()
+          ).find((p) => p.id === candidate.id) || candidate;
+        const postElig = isProfileEligibleForFailoverRail({
+          provider,
+          activeProfile: ctx.activeProfile,
+          activePlan: ctx.activePlan,
+          activeAuthMode: ctx.activeAuthMode,
+          candidate: refreshed,
+          claimedProfileIds: this.getClaimedProfileIds(provider)
+        });
+        if (!postElig.eligible) continue;
+
+        const postHealth = checkHealth(refreshed);
+        if (postHealth === 'healthy') {
+          selectedTarget = refreshed;
+          break;
+        }
+        if (postHealth === 'unknown' && cachedHealth === 'healthy') {
+          // Offline / timeout fallback: trust previously healthy cache rather than stranding the turn.
+          selectedTarget = refreshed;
+          break;
+        }
+      }
+
+      if (!selectedTarget) {
+        if (!options?.forceTest && trigger) {
+          this.lastAutoFailoverAt[provider] = now;
+          const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
+          vscode.window.showWarningMessage(
+            `Charlier · Autopilot could not switch ${providerTitle} (${trigger.poolLabel} at ${trigger.currPct}%): no eligible healthy successor left on the Relay Rail.`
+          );
+        }
+        return { triggered: true, skippedReason: 'no-healthy-successor' };
+      }
+
+      // Re-verify post-probe invariants: a manual switch, rail disable, or sibling-window
+      // takeover could have completed while pre-flight candidate probes were awaiting HTTPS.
+      if (this.disposed) {
+        return { triggered: false, skippedReason: 'disposed' };
+      }
+      if (this.switchesInFlight.has(provider)) {
+        return { triggered: false, skippedReason: 'in-flight' };
+      }
+      if (!isFailoverLockOwned(provider, lock.token)) {
+        return { triggered: false, skippedReason: 'locked-by-sibling-window' };
+      }
+      const postProbeCtx = this.resolveFailoverContext(provider);
+      if (
+        postProbeCtx.activeProfile?.id === selectedTarget.id ||
+        (ctx.activeProfile?.id &&
+          postProbeCtx.activeProfile?.id &&
+          postProbeCtx.activeProfile.id !== ctx.activeProfile.id)
+      ) {
+        return { triggered: false, skippedReason: 'active-changed' };
+      }
+      if (!options?.forceTest) {
+        const postProbeRail = this.getFailoverRailSafe(provider);
+        if (!postProbeRail.enabled) {
+          return { triggered: false, skippedReason: 'disabled' };
+        }
+        const postProbeStamp = readRecentFailoverStamp(provider);
+        const samePostProbeOrigin =
+          !isHardZeroEmergency ||
+          !ctx.activeProfile?.id ||
+          !postProbeStamp?.fromProfileId ||
+          postProbeStamp.fromProfileId === ctx.activeProfile.id;
+        if (
+          postProbeStamp &&
+          samePostProbeOrigin &&
+          Date.now() - postProbeStamp.completedAt < FAILOVER_COOLDOWN_MS
+        ) {
+          return { triggered: false, skippedReason: 'cross-window-cooldown' };
+        }
+      }
+
+      const isTestCutoff = Boolean(options?.forceTest && options?.forceTestMode === 'cutoff');
+      const autoReason = options?.forceTest
+        ? isTestCutoff
+          ? 'relay 0% cutoff test'
+          : 'relay test cut'
+        : `${trigger!.poolLabel} hit ${trigger!.currPct}%`;
+
+      // Merge any Codex `usage_limit` / `goal_usage_limited` events that arrived while
+      // pre-flight standby probes were running (`10% -> 0%` cliff race protection).
+      const usageLimitsFresh =
+        this.pendingCodexUsageLimitAt === 0 ||
+        Date.now() - this.pendingCodexUsageLimitAt <= 30_000;
+      if (provider === 'codex' && !usageLimitsFresh) {
+        this.pendingCodexUsageLimitChats.clear();
+        this.pendingCodexUsageLimitGoals.clear();
+        this.pendingCodexUsageLimitAt = 0;
+      }
+      const accumulatedUsageChats =
+        provider === 'codex' && (!options?.forceTest || isTestCutoff)
+          ? Array.from(this.pendingCodexUsageLimitChats)
+          : [];
+      const accumulatedUsageGoals =
+        provider === 'codex' && (!options?.forceTest || isTestCutoff)
+          ? Array.from(this.pendingCodexUsageLimitGoals)
+          : [];
+      if (provider === 'codex' && (!options?.forceTest || isTestCutoff)) {
+        this.pendingCodexUsageLimitChats.clear();
+        this.pendingCodexUsageLimitGoals.clear();
+        this.pendingCodexUsageLimitAt = 0;
+      }
+      const codexHasAccumulatedLimit =
+        provider === 'codex' &&
+        (accumulatedUsageChats.length > 0 || accumulatedUsageGoals.length > 0);
+
+      // Deferred Turn-Boundary Drain for Codex Autopilot: when a turn, subagent, or background
+      // script is still running and Account A has NOT yet hit hard 0% (`usageLimitExceeded`) nor
+      // explicit test cutoff, release the lock without mutating `auth.json` or writing the cooldown
+      // stamp yet, and arm the queued drain so Account A finishes cleanly before cutting to `#1`.
+      const useCodexSurgical =
+        provider === 'codex'
+          ? vscode.workspace
+              .getConfiguration('charlier')
+              .get<boolean>('codexSurgicalReload', true)
+          : false;
+      if (
+        provider === 'codex' &&
+        useCodexSurgical &&
+        !options?.forceDepletedTrigger &&
+        !codexHasAccumulatedLimit &&
+        !isTestCutoff
+      ) {
+        const reconcileFn = (this.codexQuotaService as any).reconcileActiveCodexWorkAsync;
+        if (typeof reconcileFn === 'function') {
+          await reconcileFn.call(this.codexQuotaService, 350).catch(() => null);
+        }
+        if (this.disposed) {
+          return { triggered: false, skippedReason: 'disposed' };
+        }
+        if (this.switchesInFlight.has(provider)) {
+          return { triggered: false, skippedReason: 'in-flight' };
+        }
+      }
+      const codexWork =
+        provider === 'codex'
+          ? this.getCodexActiveWorkSummary()
+          : {
+              totalBlockingCount: 0,
+              activeRootThreadIds: [] as string[],
+              activeSubagentThreadIds: [] as string[],
+              activeBackgroundProcessCount: 0,
+              waitingThreadIds: [] as string[],
+              hasBackgroundOnly: false
+            };
+      if (
+        provider === 'codex' &&
+        useCodexSurgical &&
+        !options?.forceDepletedTrigger &&
+        !codexHasAccumulatedLimit &&
+        !isTestCutoff &&
+        codexWork.totalBlockingCount > 0
+      ) {
+        if (lock) {
+          releaseFailoverLock(provider, lock.token);
+          lock = null;
+        }
+        this.queueCodexDrain({
+          targetProfileId: selectedTarget.id,
+          targetProfileName: selectedTarget.name,
+          isAutoFailover: true,
+          autoFailoverReason: autoReason,
+          isTestCut: Boolean(options?.forceTest),
+          origin: 'autopilot'
+        });
+        return {
+          triggered: true,
+          switchedToId: selectedTarget.id,
+          queuedForBoundary: true,
+          reason: autoReason
+        };
+      }
+
+      // Deferred Turn-Boundary Drain for Antigravity Autopilot (`agy >= 1.5.26`):
+      // When any chat, `/grill-me`, `/plan`, `/goal`, or subagent is active across live IDE
+      // windows and Account A still has quota headroom (`currPct > 0` or soft-drain test), defer
+      // the cut cleanly until the turn finishes or Account A hits 0% quota (auto-resuming
+      // quota-stopped runs on Account B after MCP servers report ready).
+      const useAgySurgical =
+        provider === 'antigravity'
+          ? vscode.workspace
+              .getConfiguration('charlier')
+              .get<boolean>('antigravitySurgicalReload', true)
+          : false;
+      const agyHitZero = Boolean(
+        provider === 'antigravity' &&
+          (isTestCutoff || (!options?.forceTest && trigger && trigger.currPct === 0))
+      );
+      const existingAgyDrain =
+        provider === 'antigravity' && agyHitZero ? this.pendingAntigravityDrain : null;
+      if (existingAgyDrain) {
+        this.clearPendingAntigravityDrain(false);
+      }
+      let agyResumeCascades: Array<{
+        cascadeId: string;
+        daemon: { httpPort: number; pid?: number; csrfToken: string };
+        reason?: 'usage_limit' | 'cut_now' | 'autopilot' | 'subagent_cut';
+      }> = [];
+      let agyIdleDaemonTaskCount = 0;
+      let agyLocalStoppedFiniteBgTasks = 0;
+      let agySkipSiblingDaemonPids: Set<number> | undefined;
+      if (
+        provider === 'antigravity' &&
+        useAgySurgical &&
+        (typeof (this.quotaService as any).inspectLocalAntigravityCascades === 'function' ||
+          typeof this.quotaService.inspectAllActiveAntigravityCascades === 'function')
+      ) {
+        const agyVer =
+          typeof this.quotaService.detectAgyVersionAsync === 'function'
+            ? await this.quotaService
+                .detectAgyVersionAsync()
+                .catch(() => ({ version: null, forcesSessionEpochReload: false }))
+            : { version: null, forcesSessionEpochReload: false };
+        const confirmedSafeLegacyAgy = Boolean(
+          agyVer.version && !agyVer.forcesSessionEpochReload
+        );
+        const agyInspection = confirmedSafeLegacyAgy
+          ? null
+          : await this.inspectAntigravityCascadesForSharedKeyringWrite();
+        if (agyInspection) {
+          agyIdleDaemonTaskCount = agyInspection.idleDaemonTaskCount;
+          if (agyInspection.blockingCascades.length > 0 && !agyHitZero) {
+            if (lock) {
+              releaseFailoverLock(provider, lock.token);
+              lock = null;
+            }
+            this.queueAntigravityDrain(
+              {
+                targetProfileId: selectedTarget.id,
+                targetProfileName: selectedTarget.name,
+                isAutoFailover: true,
+                autoFailoverReason: autoReason,
+                triggeredPoolKey: trigger?.poolKey ?? null,
+                isTestCut: Boolean(options?.forceTest),
+                origin: 'autopilot'
+              },
+              agyInspection
+            );
+            return {
+              triggered: true,
+              switchedToId: selectedTarget.id,
+              queuedForBoundary: true,
+              reason: autoReason
+            };
+          }
+          if (agyHitZero) {
+            if (agyInspection.busyDaemonPids?.size) {
+              agySkipSiblingDaemonPids = new Set<number>(agyInspection.busyDaemonPids);
+            }
+            agyLocalStoppedFiniteBgTasks = this.countFiniteBackgroundTasks(agyInspection, true);
+            const refreshWindowMs = Math.max(
+              this.getAutoRefreshIntervalMs() + 30_000,
+              120_000
+            );
+            const recentCutoff = Date.now() - refreshWindowMs;
+            const resumeById = new Map<
+              string,
+              { daemon: { httpPort: number; pid?: number; csrfToken: string }; reason?: 'usage_limit' | 'subagent_cut' }
+            >();
+            // Scope auto-resume strictly to THIS window's local daemon; sibling windows
+            // independently manage their own external sync and recovery.
+            for (const c of agyInspection.resumeCandidates) {
+              if (c.isSiblingDaemon) continue;
+              resumeById.set(c.cascadeId, { daemon: c.daemon, reason: 'usage_limit' });
+            }
+            if (Array.isArray(agyInspection.subagentParentCandidates)) {
+              for (const p of agyInspection.subagentParentCandidates) {
+                if (p.isSiblingDaemon || resumeById.has(p.cascadeId)) continue;
+                resumeById.set(p.cascadeId, { daemon: p.daemon, reason: 'subagent_cut' });
+              }
+            }
+            for (const c of agyInspection.errorTerminatedRoots) {
+              if (c.isSiblingDaemon) continue;
+              const trackedInDrain =
+                existingAgyDrain?.trackedRunningCascades.has(c.cascadeId) ||
+                existingAgyDrain?.trackedSubagentParents.has(c.cascadeId);
+              if (trackedInDrain || !c.lastModifiedMs || c.lastModifiedMs >= recentCutoff) {
+                resumeById.set(c.cascadeId, { daemon: c.daemon, reason: 'usage_limit' });
+              }
+            }
+            agyResumeCascades = Array.from(resumeById.entries()).map(
+              ([cascadeId, info]) => ({ cascadeId, daemon: info.daemon, reason: info.reason })
+            );
+          }
+        }
+      }
+
+      const isUsageLimitRecovery = Boolean(
+        (provider === 'codex' &&
+          (options?.forceDepletedTrigger || codexHasAccumulatedLimit || isTestCutoff)) ||
+          agyHitZero
+      );
+      const usageLimitChatThreadIds = Array.from(
+        new Set([
+          ...(isUsageLimitRecovery && options?.usageLimitThreadId && !options?.isGoalUsageLimited
+            ? [options.usageLimitThreadId]
+            : []),
+          ...(provider === 'codex' && isTestCutoff ? codexWork.activeRootThreadIds : []),
+          ...accumulatedUsageChats
+        ])
+      );
+      const usageLimitGoalThreadIds = Array.from(
+        new Set([
+          ...(isUsageLimitRecovery && options?.usageLimitThreadId && options?.isGoalUsageLimited
+            ? [options.usageLimitThreadId]
+            : []),
+          ...accumulatedUsageGoals
+        ])
+      );
+
+      this.switchesInFlight.add(provider);
+      try {
+        await this.performSwitch(selectedTarget.id, provider, false, {
+          isAutoFailover: true,
+          isTestCut: Boolean(options?.forceTest),
+          autoFailoverReason: autoReason,
+          forceImmediate: true,
+          codexTriggerKind: isUsageLimitRecovery ? 'usage_limit' : 'immediate',
+          usageLimitChatThreadIds,
+          usageLimitGoalThreadIds,
+          isUsageLimitRecovery,
+          ...(provider === 'antigravity'
+            ? {
+                resumeAntigravityCascades: agyResumeCascades,
+                idleDaemonTaskCount: agyIdleDaemonTaskCount,
+                skipSiblingDaemonPids: agySkipSiblingDaemonPids,
+                coordinatedAntigravityCut: agyHitZero ? ('usage_limit' as const) : undefined,
+                localStoppedFiniteBgTasks: agyLocalStoppedFiniteBgTasks
+              }
+            : {})
+        });
+      } finally {
+        this.switchesInFlight.delete(provider);
+      }
+
+      const completedAt = Date.now();
+      if (!options?.forceTest) {
+        this.lastAutoFailoverAt[provider] = completedAt;
+        this.lastAutoFailoverFromProfileId[provider] = ctx.activeProfile?.id || null;
+        try {
+          recordFailoverStamp(provider, {
+            windowId: this.failoverWindowId,
+            pid: process.pid,
+            fromProfileId: ctx.activeProfile?.id || null,
+            toProfileId: selectedTarget.id,
+            reason: autoReason,
+            completedAt
+          });
+        } catch {}
+      }
+
+      return {
+        triggered: true,
+        switchedToId: selectedTarget.id,
+        reason: autoReason
+      };
+    } finally {
+      if (lock) {
+        releaseFailoverLock(provider, lock.token);
+      }
+      this.failoverInFlight.delete(provider);
+    }
+  }
+
+  public async handleTestAutoFailover(
+    providerOverride?: ActiveProviderId
+  ): Promise<void> {
+    const provider = providerOverride || this.selectedProvider;
+    const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
+    const ctx = this.resolveFailoverContext(provider);
+    const rail = this.getFailoverRailSafe(provider);
+    const queue = sanitizeFailoverRailQueue({
+      rawQueue: rail.queue,
+      profiles: ctx.profiles,
+      activeProfileId: ctx.activeProfile?.id || null
+    });
+
+    if (queue.length === 0) {
+      const choice = await vscode.window.showInformationMessage(
+        `Charlier: Queue at least one standby account on the ${providerTitle} Relay Rail in the Cockpit first, then run Test Autopilot Relay Cut.`,
+        'Open Cockpit'
+      );
+      if (choice === 'Open Cockpit') {
+        await vscode.commands
+          .executeCommand('charlier.openCockpit')
+          .then(undefined, () => {});
+      }
+      return;
+    }
+
+    if (
+      (provider === 'codex' && this.codexQuotaService.getPendingExternalAuthSync?.()) ||
+      (provider === 'antigravity' && this.pendingAntigravityExternalSync)
+    ) {
+      vscode.window.showWarningMessage(
+        `Charlier: Autopilot Relay test skipped for ${providerTitle} (this window is still syncing an external switch from another window).`
+      );
+      return;
+    }
+
+    // Re-running Test Autopilot Relay Cut while a test drain is already queued executes Cut Now
+    // cleanly instead of overwriting the drain and popping a duplicate notification.
+    if (provider === 'codex' && this.pendingCodexDrain?.isTestCut) {
+      await this.handleCutNowCodex();
+      return;
+    }
+    if (provider === 'antigravity' && this.pendingAntigravityDrain?.isTestCut) {
+      await this.handleCutNowAntigravity();
+      return;
+    }
+    if (
+      (provider === 'codex' && this.pendingCodexDrain && !this.pendingCodexDrain.isTestCut) ||
+      (provider === 'antigravity' &&
+        this.pendingAntigravityDrain &&
+        !this.pendingAntigravityDrain.isTestCut)
+    ) {
+      vscode.window.showWarningMessage(
+        `Charlier: Autopilot Relay test skipped for ${providerTitle} (a live switch drain is already queued).`
+      );
+      return;
+    }
+
+    let forceTestMode: 'cutoff' | 'drain' | undefined;
+    let hasActiveMidTurn = false;
+    if (provider === 'codex') {
+      const reconcileFn = (this.codexQuotaService as any).reconcileActiveCodexWorkAsync;
+      if (typeof reconcileFn === 'function') {
+        await reconcileFn.call(this.codexQuotaService, 350).catch(() => null);
+      }
+      hasActiveMidTurn = this.getCodexActiveWorkSummary().totalBlockingCount > 0;
+    } else if (
+      typeof (this.quotaService as any).inspectLocalAntigravityCascades === 'function' ||
+      typeof this.quotaService.inspectAllActiveAntigravityCascades === 'function'
+    ) {
+      const agyVer =
+        typeof this.quotaService.detectAgyVersionAsync === 'function'
+          ? await this.quotaService
+              .detectAgyVersionAsync()
+              .catch(() => ({ version: null, forcesSessionEpochReload: false }))
+          : { version: null, forcesSessionEpochReload: false };
+      const confirmedSafeLegacyAgy = Boolean(agyVer.version && !agyVer.forcesSessionEpochReload);
+      if (!confirmedSafeLegacyAgy) {
+        const insp = await this.inspectAntigravityCascadesForSharedKeyringWrite();
+        hasActiveMidTurn = Boolean(insp && insp.blockingCascades.length > 0);
+      }
+    }
+
+    if (hasActiveMidTurn && typeof vscode.window.showQuickPick === 'function') {
+      const thresholdPct = this.getFailoverThresholdPct();
+      const picked = await vscode.window.showQuickPick(
+        [
+          {
+            label: '$(zap) Simulate 0% Hard Cutoff (Cut Now + Auto-Resume)',
+            description: 'Immediate mid-turn cut + full 0% auto-resume pipeline',
+            mode: 'cutoff' as const
+          },
+          {
+            label: `$(sync) Simulate ${thresholdPct}% Soft Drain (Finish Turn, Then Cut)`,
+            description: 'Queues turn-boundary drain until current turn finishes',
+            mode: 'drain' as const
+          }
+        ],
+        {
+          title: `Test Autopilot Relay Cut (${providerTitle})`,
+          placeHolder: 'Active turn detected - choose which Autopilot Relay path to simulate'
+        }
+      );
+      if (!picked) {
+        return;
+      }
+      forceTestMode = picked.mode;
+    }
+
+    const res = await this.evaluateAutoFailover(provider, { forceTest: true, forceTestMode });
+    if (!res.switchedToId) {
+      const detail =
+        res.skippedReason === 'no-healthy-successor'
+          ? 'no eligible healthy standby found on the Relay Rail'
+          : res.skippedReason === 'locked-by-sibling-window'
+            ? 'another IDE window is already executing a failover cut'
+            : res.skippedReason || 'busy';
+      vscode.window.showWarningMessage(
+        `Charlier: Autopilot Relay test skipped for ${providerTitle} (${detail}).`
+      );
+    }
+  }
+
+  private flashLiveCutCue(
+    provider: ActiveProviderId,
+    profileName: string,
+    detail: string,
+    pillLabel = 'LIVE CUT',
+    durationMs = 2200
+  ): void {
+    if (this.disposed) return;
+    const providerLabel = provider === 'codex' ? 'Codex' : 'Antigravity';
+    this.sidebar?.notifyLiveCut?.(provider, pillLabel, detail, durationMs);
+    this.clearLiveCutCue();
+    if (typeof vscode.window.withProgress === 'function') {
+      const actionVerb =
+        pillLabel === 'AUTO-CUT'
+          ? 'Auto-cut'
+          : pillLabel === 'RECONNECTED'
+            ? 'Reconnected'
+            : 'Live cut';
+      const title = `Charlier · ${actionVerb} ${providerLabel} to "${profileName}" (${detail})`;
+      const location = vscode.ProgressLocation?.Notification ?? 15;
+      const done = new Promise<void>((resolve) => {
+        this.liveCutResolve = resolve;
+        const timer = setTimeout(() => {
+          if (this.liveCutTimer === timer) {
+            this.liveCutTimer = null;
+          }
+          if (this.liveCutResolve === resolve) {
+            this.liveCutResolve = null;
+          }
+          resolve();
+        }, durationMs);
+        timer.unref?.();
+        this.liveCutTimer = timer;
+      });
+      Promise.resolve(
+        vscode.window.withProgress(
+          {
+            location,
+            title,
+            cancellable: false
+          },
+          () => done
+        )
+      ).catch(() => {});
+    }
+  }
+
   public dispose(): void {
     this.disposed = true;
+    this.antigravityPanelOnAuthGate = false;
+    this.codexPanelOnAuthGate = false;
+    this.clearPendingCodexDrain(false);
+    this.clearPendingAntigravityDrain(false);
+    this.clearPendingAntigravityExternalSync(false);
+    this.pendingCodexUsageLimitChats.clear();
+    this.pendingCodexUsageLimitGoals.clear();
+    try {
+      this.unsubCodexTurnLifecycle?.();
+    } catch {}
+    this.unsubCodexTurnLifecycle = null;
+    try {
+      this.unsubCodexExternalSync?.();
+    } catch {}
+    this.unsubCodexExternalSync = null;
+    this.clearLiveCutCue();
     this.stopAwaitingLoginWatch();
     this.stopAutoRefreshLoop();
     for (const key of Object.keys(this.activityRefreshTimers) as ActiveProviderId[]) {
@@ -5613,11 +12199,20 @@ export class UIController implements vscode.Disposable {
       clearTimeout(this.loginFollowUpTimer);
       this.loginFollowUpTimer = null;
     }
+    if (this.focusAuthGateFollowUpTimer) {
+      clearTimeout(this.focusAuthGateFollowUpTimer);
+      this.focusAuthGateFollowUpTimer = null;
+    }
     if (this.autoSwitchDebounceTimer) {
       clearTimeout(this.autoSwitchDebounceTimer);
       this.autoSwitchDebounceTimer = null;
     }
+    for (const timer of this.cutSignalCleanupTimers) {
+      clearTimeout(timer);
+    }
+    this.cutSignalCleanupTimers.clear();
     this.claimedTerminals.clear();
+    this.launchedCliTerminals.clear();
     this.statusBarItem.dispose();
   }
 }

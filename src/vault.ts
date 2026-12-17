@@ -4,6 +4,7 @@ import * as path from 'path';
 import {
   getActiveGoogleAccountsPath,
   getActiveOAuthCredsPath,
+  getCharlierDir,
   getProfilesDir,
   getStateFilePath
 } from './constants';
@@ -16,6 +17,7 @@ import {
 import {
   ProfileMetadata,
   CharlierState,
+  FailoverRailConfig,
   LiveSessionInfo,
   CachedQuotaMetric,
   PrepareNewLoginResult,
@@ -23,6 +25,510 @@ import {
   AuthHealthStatus
 } from './types';
 import { KeyringManager } from './keyring';
+import {
+  isUnverifiedPlaceholderProQuota,
+  sanitizeUnverifiedAntigravityQuota
+} from './quota-values';
+
+export const FAILOVER_LOCK_STALE_MS = 15_000;
+export const FAILOVER_COOLDOWN_MS = 60_000;
+export const CODEX_DRAIN_LEASE_MAX_MS = 10 * 60_000;
+export const DRAIN_LEASE_MAX_MS = CODEX_DRAIN_LEASE_MAX_MS;
+export const ANTIGRAVITY_CUT_SIGNAL_MAX_MS = 15_000;
+
+export interface AntigravityCutSignalPayload {
+  id: string;
+  originWindowId: string;
+  originPid: number;
+  fromEmail: string | null;
+  targetEmail: string;
+  targetProfileName: string;
+  triggerKind: 'cut_now' | 'usage_limit' | 'autopilot';
+  isAutoFailover: boolean;
+  committed: boolean;
+  createdAt: number;
+}
+
+export interface DrainLeasePayload {
+  windowId: string;
+  pid: number;
+  fromProfileId: string | null;
+  toProfileId: string;
+  leasedAt: number;
+}
+export type CodexDrainLeasePayload = DrainLeasePayload;
+
+export interface FailoverLockPayload {
+  token: string;
+  pid: number;
+  windowId: string;
+  fromProfileId: string | null;
+  toProfileId: string | null;
+  acquiredAt: number;
+}
+
+export interface FailoverStampPayload {
+  windowId: string;
+  pid: number;
+  fromProfileId: string | null;
+  toProfileId: string;
+  reason: string;
+  completedAt: number;
+}
+
+export function isPidAliveCrossOs(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function sleepSyncBackoff(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    if (typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function') {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    }
+  } catch {}
+}
+
+export function getFailoverLockPath(provider: ActiveProviderId): string {
+  return path.join(getCharlierDir(), `failover-${provider}.lock`);
+}
+
+export function getFailoverStampPath(provider: ActiveProviderId): string {
+  return path.join(getCharlierDir(), `failover-${provider}.last.json`);
+}
+
+export function getDrainLeasePath(provider: ActiveProviderId): string {
+  return path.join(getCharlierDir(), `failover-${provider}-drain.lease.json`);
+}
+
+export function getCodexDrainLeasePath(): string {
+  return getDrainLeasePath('codex');
+}
+
+export function getAntigravityCutSignalPath(): string {
+  return path.join(getCharlierDir(), 'antigravity-cut-signal.json');
+}
+
+function writeAtomicJsonFileSync(filePath: string, data: unknown): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const buf = Buffer.from(JSON.stringify(data, null, 2), 'utf8');
+  const retryDelays = [10, 25, 50];
+  try {
+    fs.writeFileSync(tmpPath, buf, { mode: 0o600 });
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        if (err?.code !== 'EBUSY' && err?.code !== 'EPERM' && err?.code !== 'EACCES') {
+          break;
+        }
+        if (attempt < retryDelays.length) {
+          sleepSyncBackoff(retryDelays[attempt]);
+        }
+      }
+    }
+    try {
+      fs.copyFileSync(tmpPath, filePath);
+      return;
+    } catch {
+      if (lastErr) throw lastErr;
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {}
+  }
+}
+
+/**
+ * Cross-OS kernel-atomic (`O_CREAT | O_EXCL` / `CREATE_NEW`) multi-window failover lock.
+ * Recovers automatically from stale (>15s) or dead-PID locks while guarding against
+ * freshly opened lockfiles mid-write (<2s).
+ */
+export function acquireFailoverLock(
+  provider: ActiveProviderId,
+  info: { windowId: string; fromProfileId: string | null; toProfileId?: string | null },
+  now = Date.now(),
+  staleMs = FAILOVER_LOCK_STALE_MS
+): FailoverLockPayload | null {
+  const charlierDir = getCharlierDir();
+  if (!fs.existsSync(charlierDir)) {
+    fs.mkdirSync(charlierDir, { recursive: true, mode: 0o700 });
+  }
+  const lockPath = getFailoverLockPath(provider);
+  const payload: FailoverLockPayload = {
+    token: `${process.pid}-${now}-${crypto.randomBytes(6).toString('hex')}`,
+    pid: process.pid,
+    windowId: info.windowId,
+    fromProfileId: info.fromProfileId,
+    toProfileId: info.toProfileId ?? null,
+    acquiredAt: now
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, JSON.stringify(payload), 0, 'utf8');
+      fs.closeSync(fd);
+      fd = null;
+      return payload;
+    } catch (err: any) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if (err?.code !== 'EEXIST') {
+        return null;
+      }
+      try {
+        const st = fs.statSync(lockPath);
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        let existing: Partial<FailoverLockPayload> | null = null;
+        if (raw) {
+          try {
+            existing = JSON.parse(raw);
+          } catch {
+            existing = null;
+          }
+        }
+        const mtimeAgeMs = now - st.mtimeMs;
+        const payloadAgeMs =
+          typeof existing?.acquiredAt === 'number' && Number.isFinite(existing.acquiredAt)
+            ? now - existing.acquiredAt
+            : mtimeAgeMs;
+        const deadForeignPid = Boolean(
+          existing &&
+            typeof existing.pid === 'number' &&
+            existing.pid !== process.pid &&
+            !isPidAliveCrossOs(existing.pid)
+        );
+        const unparseableStale = !existing && mtimeAgeMs > 2000;
+        if (payloadAgeMs > staleMs || deadForeignPid || unparseableStale) {
+          try {
+            // Re-verify lock identity before unlinking so two sibling windows recovering the
+            // same stale lock do not unlink each other's freshly acquired lock.
+            const recheckSt = fs.statSync(lockPath);
+            const recheckRaw = fs.readFileSync(lockPath, 'utf8').trim();
+            let sameStaleLock = recheckSt.mtimeMs === st.mtimeMs;
+            if (existing?.token && recheckRaw) {
+              try {
+                const recheckParsed = JSON.parse(recheckRaw) as Partial<FailoverLockPayload>;
+                sameStaleLock = recheckParsed?.token === existing.token;
+              } catch {
+                sameStaleLock = false;
+              }
+            }
+            if (sameStaleLock) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {}
+          continue;
+        }
+      } catch (inspectErr: any) {
+        if (inspectErr?.code === 'ENOENT') {
+          continue;
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+export function isFailoverLockOwned(provider: ActiveProviderId, token: string): boolean {
+  const lockPath = getFailoverLockPath(provider);
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<FailoverLockPayload>;
+    return parsed?.token === token;
+  } catch {
+    return false;
+  }
+}
+
+export function releaseFailoverLock(provider: ActiveProviderId, token: string): void {
+  const lockPath = getFailoverLockPath(provider);
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<FailoverLockPayload>;
+    if (parsed?.token === token) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {}
+}
+
+export function recordFailoverStamp(
+  provider: ActiveProviderId,
+  stamp: FailoverStampPayload
+): void {
+  writeAtomicJsonFileSync(getFailoverStampPath(provider), stamp);
+}
+
+export function writeDrainLease(
+  provider: ActiveProviderId,
+  lease: DrainLeasePayload
+): void {
+  try {
+    writeAtomicJsonFileSync(getDrainLeasePath(provider), lease);
+  } catch {}
+}
+
+export function clearDrainLease(provider: ActiveProviderId, windowId: string): void {
+  const leasePath = getDrainLeasePath(provider);
+  try {
+    if (!fs.existsSync(leasePath)) return;
+    const parsed = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as Partial<DrainLeasePayload>;
+    if (!parsed?.windowId || parsed.windowId === windowId) {
+      fs.unlinkSync(leasePath);
+    }
+  } catch {}
+}
+
+export function readForeignDrainLease(
+  provider: ActiveProviderId,
+  ownWindowId: string,
+  activeFromProfileId: string | null,
+  now = Date.now(),
+  maxAgeMs = DRAIN_LEASE_MAX_MS
+): DrainLeasePayload | null {
+  const leasePath = getDrainLeasePath(provider);
+  try {
+    if (!fs.existsSync(leasePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as Partial<DrainLeasePayload>;
+    if (
+      !parsed ||
+      typeof parsed.windowId !== 'string' ||
+      !parsed.windowId ||
+      typeof parsed.pid !== 'number' ||
+      typeof parsed.leasedAt !== 'number' ||
+      !Number.isFinite(parsed.leasedAt) ||
+      typeof parsed.toProfileId !== 'string'
+    ) {
+      return null;
+    }
+    if (parsed.windowId === ownWindowId) {
+      return null;
+    }
+    const ageMs = now - parsed.leasedAt;
+    if (ageMs < -5000 || ageMs > maxAgeMs || !isPidAliveCrossOs(parsed.pid)) {
+      try {
+        fs.unlinkSync(leasePath);
+      } catch {}
+      return null;
+    }
+    if (
+      activeFromProfileId &&
+      parsed.fromProfileId &&
+      parsed.fromProfileId !== activeFromProfileId
+    ) {
+      return null;
+    }
+    return {
+      windowId: parsed.windowId,
+      pid: parsed.pid,
+      fromProfileId: typeof parsed.fromProfileId === 'string' ? parsed.fromProfileId : null,
+      toProfileId: parsed.toProfileId,
+      leasedAt: parsed.leasedAt
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCodexDrainLease(lease: CodexDrainLeasePayload): void {
+  writeDrainLease('codex', lease);
+}
+
+export function writeAntigravityCutSignal(signal: AntigravityCutSignalPayload): void {
+  try {
+    writeAtomicJsonFileSync(getAntigravityCutSignalPath(), signal);
+  } catch {}
+}
+
+export function clearAntigravityCutSignal(signalId?: string): void {
+  const signalPath = getAntigravityCutSignalPath();
+  try {
+    if (!fs.existsSync(signalPath)) return;
+    if (signalId) {
+      const parsed = JSON.parse(
+        fs.readFileSync(signalPath, 'utf8')
+      ) as Partial<AntigravityCutSignalPayload>;
+      if (parsed?.id && parsed.id !== signalId) {
+        return;
+      }
+    }
+    fs.unlinkSync(signalPath);
+  } catch {}
+}
+
+export function readForeignAntigravityCutSignal(
+  ownWindowId: string,
+  expectedTargetEmail: string | null,
+  lastConsumedId: string | null = null,
+  now = Date.now(),
+  maxAgeMs = ANTIGRAVITY_CUT_SIGNAL_MAX_MS
+): AntigravityCutSignalPayload | null {
+  const signalPath = getAntigravityCutSignalPath();
+  try {
+    if (!fs.existsSync(signalPath)) return null;
+    const parsed = JSON.parse(
+      fs.readFileSync(signalPath, 'utf8')
+    ) as Partial<AntigravityCutSignalPayload>;
+    if (
+      !parsed ||
+      typeof parsed.id !== 'string' ||
+      !parsed.id ||
+      typeof parsed.originWindowId !== 'string' ||
+      !parsed.originWindowId ||
+      typeof parsed.originPid !== 'number' ||
+      typeof parsed.targetEmail !== 'string' ||
+      !parsed.targetEmail.trim() ||
+      typeof parsed.createdAt !== 'number' ||
+      !Number.isFinite(parsed.createdAt)
+    ) {
+      return null;
+    }
+    const ageMs = now - parsed.createdAt;
+    if (ageMs < -5000 || ageMs > maxAgeMs) {
+      try {
+        fs.unlinkSync(signalPath);
+      } catch {}
+      return null;
+    }
+    if (parsed.originWindowId === ownWindowId) {
+      return null;
+    }
+    if (lastConsumedId && parsed.id === lastConsumedId) {
+      return null;
+    }
+    const normTarget = parsed.targetEmail.trim().toLowerCase();
+    if (
+      expectedTargetEmail &&
+      expectedTargetEmail.trim().toLowerCase() !== normTarget
+    ) {
+      return null;
+    }
+    const triggerKind: 'cut_now' | 'usage_limit' | 'autopilot' =
+      parsed.triggerKind === 'usage_limit' || parsed.triggerKind === 'autopilot'
+        ? parsed.triggerKind
+        : 'cut_now';
+    return {
+      id: parsed.id,
+      originWindowId: parsed.originWindowId,
+      originPid: parsed.originPid,
+      fromEmail: typeof parsed.fromEmail === 'string' && parsed.fromEmail.trim()
+        ? parsed.fromEmail.trim().toLowerCase()
+        : null,
+      targetEmail: normTarget,
+      targetProfileName:
+        typeof parsed.targetProfileName === 'string' && parsed.targetProfileName.trim()
+          ? parsed.targetProfileName.trim()
+          : parsed.targetEmail.trim(),
+      triggerKind,
+      isAutoFailover: Boolean(parsed.isAutoFailover),
+      committed: Boolean(parsed.committed),
+      createdAt: parsed.createdAt
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearCodexDrainLease(windowId: string): void {
+  clearDrainLease('codex', windowId);
+}
+
+export function readForeignCodexDrainLease(
+  ownWindowId: string,
+  activeFromProfileId: string | null,
+  now = Date.now(),
+  maxAgeMs = CODEX_DRAIN_LEASE_MAX_MS
+): CodexDrainLeasePayload | null {
+  return readForeignDrainLease('codex', ownWindowId, activeFromProfileId, now, maxAgeMs);
+}
+
+export function readRecentFailoverStamp(provider: ActiveProviderId): FailoverStampPayload | null {
+  const stampPath = getFailoverStampPath(provider);
+  try {
+    if (!fs.existsSync(stampPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(stampPath, 'utf8')) as Partial<FailoverStampPayload>;
+    if (
+      parsed &&
+      typeof parsed.completedAt === 'number' &&
+      Number.isFinite(parsed.completedAt) &&
+      typeof parsed.toProfileId === 'string'
+    ) {
+      return {
+        windowId: typeof parsed.windowId === 'string' ? parsed.windowId : '',
+        pid: typeof parsed.pid === 'number' ? parsed.pid : 0,
+        fromProfileId: typeof parsed.fromProfileId === 'string' ? parsed.fromProfileId : null,
+        toProfileId: parsed.toProfileId,
+        reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+        completedAt: parsed.completedAt
+      };
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Mirrors `agy`'s `NewCompositeTokenStorage` / `shouldBypassKeyring` detectors across
+ * Windows, macOS, and Linux so `~/.gemini/jetski-standalone-oauth-token` is populated
+ * whenever `agy` falls back to `fileTokenStorage` (keyring unavailable, explicit override,
+ * `*-keyring-unavailable` timeout marker, headless Linux without D-Bus, SSH, WSL, or container).
+ */
+export function shouldWriteAntigravityFileTokenStore(
+  geminiDir: string,
+  keyringWriteOk: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  hasDockerEnv?: boolean
+): boolean {
+  if (!keyringWriteOk) return true;
+  const forceFileEnv = String(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE || '').trim().toLowerCase();
+  if (forceFileEnv === 'true' || forceFileEnv === '1' || forceFileEnv === 't') {
+    return true;
+  }
+  try {
+    if (fs.existsSync(geminiDir)) {
+      const entries = fs.readdirSync(geminiDir);
+      if (entries.some((name) => name.endsWith('-keyring-unavailable'))) {
+        return true;
+      }
+    }
+  } catch {}
+  if (platform === 'linux') {
+    if (!(env.DBUS_SESSION_BUS_ADDRESS || '').trim()) return true;
+    if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) return true;
+    if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true;
+    if (env.container) return true;
+    if (hasDockerEnv !== undefined) {
+      if (hasDockerEnv) return true;
+    } else {
+      try {
+        if (fs.existsSync('/.dockerenv')) return true;
+      } catch {}
+    }
+  }
+  return false;
+}
 
 export class Vault {
   private keyring: KeyringManager;
@@ -32,6 +538,10 @@ export class Vault {
   constructor(keyring: KeyringManager) {
     this.keyring = keyring;
     this.ensureDirectories();
+  }
+
+  public isLinuxSecretToolMissing(): boolean {
+    return Boolean(this.keyring?.lastLinuxSecretToolMissing);
   }
 
   public invalidateLiveSessionCache(): void {
@@ -177,6 +687,40 @@ export class Vault {
     };
   }
 
+  private getActiveStandaloneTokenPath(): string {
+    return path.join(path.dirname(getActiveOAuthCredsPath()), 'jetski-standalone-oauth-token');
+  }
+
+  private readActiveStandaloneToken(): string | null {
+    const standalonePath = this.getActiveStandaloneTokenPath();
+    if (!fs.existsSync(standalonePath)) return null;
+    try {
+      const raw = fs.readFileSync(standalonePath, 'utf8').trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed?.token && (parsed.token.access_token || parsed.token.refresh_token)) {
+        return raw;
+      }
+    } catch {}
+    return null;
+  }
+
+  private readActiveStoredToken(): string | null {
+    const geminiDir = path.dirname(getActiveOAuthCredsPath());
+    if (shouldWriteAntigravityFileTokenStore(geminiDir, true)) {
+      return this.readActiveStandaloneToken() ?? this.keyring.read();
+    }
+    return this.keyring.read() ?? this.readActiveStandaloneToken();
+  }
+
+  private async readActiveStoredTokenAsync(): Promise<string | null> {
+    const geminiDir = path.dirname(getActiveOAuthCredsPath());
+    if (shouldWriteAntigravityFileTokenStore(geminiDir, true)) {
+      return this.readActiveStandaloneToken() ?? (await this.keyring.readAsync());
+    }
+    return (await this.keyring.readAsync()) ?? this.readActiveStandaloneToken();
+  }
+
   public getLiveSessionInfo(force = false): LiveSessionInfo {
     const now = Date.now();
     if (!force && this.cachedLiveSession && now - this.cachedLiveSessionTime < 4000) {
@@ -184,10 +728,12 @@ export class Vault {
     }
 
     const disk = this.parseDiskSessionState();
+    const geminiDir = path.dirname(getActiveOAuthCredsPath());
 
-    // Only if disk information is missing do we query OS Keyring fallback
-    if (!disk.email || !disk.hasOAuthCreds) {
-      const keyringRaw = this.keyring.read();
+    // Query OS Keyring / standalone fileTokenStorage fallback when disk info is incomplete
+    // or when agy is running in fileTokenStorage mode (headless Linux, SSH, WSL, container).
+    if (!disk.email || !disk.hasOAuthCreds || shouldWriteAntigravityFileTokenStore(geminiDir, true)) {
+      const keyringRaw = this.readActiveStoredToken();
       this.applyKeyringFallback(keyringRaw, disk);
     }
 
@@ -215,9 +761,10 @@ export class Vault {
     }
 
     const disk = this.parseDiskSessionState();
+    const geminiDir = path.dirname(getActiveOAuthCredsPath());
 
-    if (!disk.email || !disk.hasOAuthCreds) {
-      const keyringRaw = await this.keyring.readAsync();
+    if (!disk.email || !disk.hasOAuthCreds || shouldWriteAntigravityFileTokenStore(geminiDir, true)) {
+      const keyringRaw = await this.readActiveStoredTokenAsync();
       this.applyKeyringFallback(keyringRaw, disk);
     }
 
@@ -275,6 +822,7 @@ export class Vault {
     // Deduplicate any profiles sharing the same non-Unknown email (keeping the newest/credentialed entry)
     const seenEmails = new Map<string, ProfileMetadata>();
     const deduped: ProfileMetadata[] = [];
+    const prunedMap = new Map<string, string>();
     for (const p of profiles) {
       const emailKey = (p.email || '').trim().toLowerCase();
       if (!emailKey || emailKey === 'unknown') {
@@ -296,14 +844,48 @@ export class Vault {
           if (!fs.existsSync(getProfileCliHomeDir('antigravity', prev.id))) {
             try {
               fs.rmSync(path.join(profilesDir, prev.id), { recursive: true, force: true });
+              prunedMap.set(prev.id, p.id);
             } catch {}
           }
         } else if (!fs.existsSync(getProfileCliHomeDir('antigravity', p.id))) {
           try {
             fs.rmSync(path.join(profilesDir, p.id), { recursive: true, force: true });
+            prunedMap.set(p.id, prev.id);
           } catch {}
         }
       }
+    }
+
+    if (prunedMap.size > 0) {
+      try {
+        const state = this.getState();
+        let stateChanged = false;
+        const patch: Partial<CharlierState> = {};
+        if (state.activeProfileId && prunedMap.has(state.activeProfileId)) {
+          patch.activeProfileId = prunedMap.get(state.activeProfileId)!;
+          stateChanged = true;
+        }
+        const rail = state.failoverRail?.antigravity;
+        if (rail && Array.isArray(rail.queue) && rail.queue.some((id) => prunedMap.has(id))) {
+          const seenQ = new Set<string>();
+          const nextQueue: string[] = [];
+          for (const id of rail.queue) {
+            const mapped = prunedMap.get(id) ?? id;
+            if (!seenQ.has(mapped)) {
+              seenQ.add(mapped);
+              nextQueue.push(mapped);
+            }
+          }
+          patch.failoverRail = {
+            ...state.failoverRail,
+            antigravity: { ...rail, queue: nextQueue }
+          };
+          stateChanged = true;
+        }
+        if (stateChanged) {
+          this.saveState(patch);
+        }
+      } catch {}
     }
 
     return deduped.map((p) => this.sanitizeLoadedProfile(p));
@@ -311,7 +893,12 @@ export class Vault {
 
   private sanitizeLoadedProfile(meta: ProfileMetadata): ProfileMetadata {
     if (!meta || !meta.cachedQuota) return meta;
-    const cq = { ...meta.cachedQuota };
+    let cq: CachedQuotaMetric = { ...meta.cachedQuota };
+    let needsDiskSelfHeal = false;
+    if (isUnverifiedPlaceholderProQuota(cq, meta.authStatus, meta.planOverride)) {
+      cq = sanitizeUnverifiedAntigravityQuota(cq, meta.authStatus, meta.planOverride) || cq;
+      needsDiskSelfHeal = true;
+    }
     const effectivePlan = String(meta.planOverride || cq.plan || 'FREE').toUpperCase();
     cq.argon = '--';
     delete cq.argonReset;
@@ -327,7 +914,19 @@ export class Vault {
       delete cq.claude7dReset;
       delete cq.claudeReset;
     }
-    return { ...meta, cachedQuota: cq };
+    const sanitized: ProfileMetadata = { ...meta, cachedQuota: cq };
+    if (needsDiskSelfHeal && meta.id) {
+      try {
+        const folder = this.getSafeProfileFolder(meta.id);
+        if (folder) {
+          const metaPath = path.join(folder, 'metadata.json');
+          if (fs.existsSync(metaPath)) {
+            this.atomicWriteFile(metaPath, Buffer.from(JSON.stringify(sanitized, null, 2), 'utf8'));
+          }
+        }
+      } catch {}
+    }
+    return sanitized;
   }
 
   public getProfile(id: string): ProfileMetadata | null {
@@ -353,13 +952,14 @@ export class Vault {
         const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as CharlierState;
         return {
           ...parsed,
-          selectedProviderByHost: parsed.selectedProviderByHost ?? {}
+          selectedProviderByHost: parsed.selectedProviderByHost ?? {},
+          failoverRail: parsed.failoverRail ?? {}
         };
       } catch {
         // Fallback
       }
     }
-    return { activeProfileId: null, selectedProviderByHost: {}, lastUpdated: 0 };
+    return { activeProfileId: null, selectedProviderByHost: {}, failoverRail: {}, lastUpdated: 0 };
   }
 
   public saveState(state: Partial<CharlierState>): void {
@@ -400,10 +1000,18 @@ export class Vault {
               ...(state.selectedProviderByHost || {})
             }
           : undefined;
+      const mergedFailoverRail =
+        state.failoverRail || current.failoverRail
+          ? {
+              ...(current.failoverRail || {}),
+              ...(state.failoverRail || {})
+            }
+          : undefined;
       const merged: CharlierState = {
         ...current,
         ...state,
         ...(mergedHostMap ? { selectedProviderByHost: mergedHostMap } : {}),
+        ...(mergedFailoverRail ? { failoverRail: mergedFailoverRail } : {}),
         lastUpdated: state.lastUpdated ?? Date.now()
       };
       this.atomicWriteFile(stateFile, Buffer.from(JSON.stringify(merged, null, 2), 'utf8'));
@@ -417,6 +1025,59 @@ export class Vault {
         } catch {}
       }
     }
+  }
+
+  public getFailoverRail(provider: ActiveProviderId): FailoverRailConfig {
+    const entry = this.getState().failoverRail?.[provider];
+    const queue = Array.isArray(entry?.queue)
+      ? Array.from(
+          new Set(
+            entry.queue
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => id.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+    return {
+      enabled: Boolean(entry?.enabled),
+      queue
+    };
+  }
+
+  public setFailoverRail(
+    provider: ActiveProviderId,
+    rail: FailoverRailConfig
+  ): FailoverRailConfig {
+    const normalized: FailoverRailConfig = {
+      enabled: Boolean(rail.enabled),
+      queue: Array.isArray(rail.queue)
+        ? Array.from(
+            new Set(
+              rail.queue
+                .filter((id): id is string => typeof id === 'string')
+                .map((id) => id.trim())
+                .filter(Boolean)
+            )
+          )
+        : []
+    };
+    this.saveState({
+      failoverRail: { [provider]: normalized },
+      lastUpdated: Date.now()
+    });
+    return normalized;
+  }
+
+  public pruneProfileFromFailoverRail(provider: ActiveProviderId, profileId: string): boolean {
+    const current = this.getFailoverRail(provider);
+    if (!current.queue.includes(profileId)) return false;
+    const nextQueue = current.queue.filter((id) => id !== profileId);
+    this.setFailoverRail(provider, {
+      enabled: current.enabled,
+      queue: nextQueue
+    });
+    return true;
   }
 
   public setSelectedProvider(provider: ActiveProviderId): void {
@@ -508,35 +1169,44 @@ export class Vault {
       } catch {}
     }
     const isUnverifiedLive = live.authStatus === 'unverified';
+    const isBrokenLive = live.authStatus === 'revoked' || live.authStatus === 'expired';
     const preserveUnverifiedExisting = Boolean(
       !isUnverifiedLive &&
+        !isBrokenLive &&
         existing?.authStatus === 'unverified' &&
         live.authStatus !== 'ok' &&
         !liveMetric
     );
     const preserveRevokedStatus = Boolean(
       !isUnverifiedLive &&
+        !isBrokenLive &&
         existing &&
         (existing.authStatus === 'revoked' || existing.authStatus === 'expired') &&
         ((!prevRt && !nextRt) || (Boolean(prevRt) && nextRt === prevRt))
     );
-    const resolvedAuthStatus: AuthHealthStatus = isUnverifiedLive
-      ? 'unverified'
-      : preserveUnverifiedExisting
+    const resolvedAuthStatus: AuthHealthStatus = isBrokenLive
+      ? live.authStatus!
+      : isUnverifiedLive
         ? 'unverified'
-        : preserveRevokedStatus
-          ? existing!.authStatus!
-          : 'ok';
-    const resolvedErrorCode = isUnverifiedLive
-      ? live.authErrorCode || 'VALIDATION_REQUIRED'
-      : preserveUnverifiedExisting || preserveRevokedStatus
-        ? existing?.authErrorCode
-        : undefined;
-    const resolvedErrorMessage = isUnverifiedLive
-      ? live.authErrorMessage || 'Verify your account to continue.'
-      : preserveUnverifiedExisting || preserveRevokedStatus
-        ? existing?.authErrorMessage
-        : undefined;
+        : preserveUnverifiedExisting
+          ? 'unverified'
+          : preserveRevokedStatus
+            ? existing!.authStatus!
+            : 'ok';
+    const resolvedErrorCode = isBrokenLive
+      ? live.authErrorCode || existing?.authErrorCode
+      : isUnverifiedLive
+        ? live.authErrorCode || 'VALIDATION_REQUIRED'
+        : preserveUnverifiedExisting || preserveRevokedStatus
+          ? existing?.authErrorCode
+          : undefined;
+    const resolvedErrorMessage = isBrokenLive
+      ? live.authErrorMessage || existing?.authErrorMessage
+      : isUnverifiedLive
+        ? live.authErrorMessage || 'Verify your account to continue.'
+        : preserveUnverifiedExisting || preserveRevokedStatus
+          ? existing?.authErrorMessage
+          : undefined;
     const resolvedValidationUrl = isUnverifiedLive
       ? live.validationUrl || existing?.validationUrl
       : preserveUnverifiedExisting
@@ -583,7 +1253,7 @@ export class Vault {
     }
 
     const live = this.getLiveSessionInfo();
-    const keyringSecret = this.keyring.read();
+    const keyringSecret = this.readActiveStoredToken();
     const targetName = newName && newName.trim() ? newName.trim() : existing.name;
     const resolvedEmail = live.email || existing.email;
 
@@ -610,7 +1280,7 @@ export class Vault {
       ...(sessionHint?.authErrorMessage ? { authErrorMessage: sessionHint.authErrorMessage } : {}),
       ...(sessionHint?.validationUrl ? { validationUrl: sessionHint.validationUrl } : {})
     };
-    const keyringSecret = await this.keyring.readAsync();
+    const keyringSecret = await this.readActiveStoredTokenAsync();
     const targetName = newName && newName.trim() ? newName.trim() : existing.name;
     const resolvedEmail = live.email || existing.email;
 
@@ -649,7 +1319,7 @@ export class Vault {
       ...(sessionHint?.validationUrl ? { validationUrl: sessionHint.validationUrl } : {})
     };
     const oauthPath = getActiveOAuthCredsPath();
-    const keyringSecret = this.keyring.read();
+    const keyringSecret = this.readActiveStoredToken();
     const hasCreds = this.hasValidOAuthFile(oauthPath) || Boolean(keyringSecret);
     const resolvedEmail = (live.email || '').trim();
 
@@ -715,7 +1385,7 @@ export class Vault {
       ...(sessionHint?.validationUrl ? { validationUrl: sessionHint.validationUrl } : {})
     };
     const oauthPath = getActiveOAuthCredsPath();
-    const keyringSecret = await this.keyring.readAsync();
+    const keyringSecret = await this.readActiveStoredTokenAsync();
     const hasCreds = this.hasValidOAuthFile(oauthPath) || Boolean(keyringSecret);
     const resolvedEmail = (live.email || '').trim();
 
@@ -794,7 +1464,15 @@ export class Vault {
       (p) => p.email.toLowerCase() === email.toLowerCase()
     );
     if (existing) {
-      await this.syncActiveCredentialsToProfileAsync(existing.id, baseLive);
+      const mergedLive: LiveSessionInfo = {
+        ...baseLive,
+        ...(sessionHint?.email ? { email: sessionHint.email } : {}),
+        ...(sessionHint?.authStatus ? { authStatus: sessionHint.authStatus } : {}),
+        ...(sessionHint?.authErrorCode ? { authErrorCode: sessionHint.authErrorCode } : {}),
+        ...(sessionHint?.authErrorMessage ? { authErrorMessage: sessionHint.authErrorMessage } : {}),
+        ...(sessionHint?.validationUrl ? { validationUrl: sessionHint.validationUrl } : {})
+      };
+      await this.syncActiveCredentialsToProfileAsync(existing.id, mergedLive);
       if (liveMetric && liveMetric.updatedAt > (existing.cachedQuota?.updatedAt || 0)) {
         const metaPath = path.join(getProfilesDir(), existing.id, 'metadata.json');
         if (fs.existsSync(metaPath)) {
@@ -833,92 +1511,111 @@ export class Vault {
     const accountsPath = getActiveGoogleAccountsPath();
     const oauthPath = getActiveOAuthCredsPath();
 
-    // 1. Always write an authoritative, non-empty google_accounts.json on switch
+    // 1. Prepare authoritative google_accounts.json payload and auto-heal the profile copy
     const cleanAccountsPayload = Buffer.from(
       JSON.stringify({ active: meta.email || '', old: [] }, null, 2),
       'utf8'
     );
-    this.atomicWriteFile(accountsPath, cleanAccountsPayload);
-
-    // Auto-heal the profile's stored google_accounts.json if it was empty
     try {
       this.atomicWriteFile(sourceAccounts, cleanAccountsPayload);
     } catch {}
 
-    // 2. Restore or synthesize oauth_creds.json so disk fast-path is always populated
-    if (fs.existsSync(sourceOAuth)) {
-      this.atomicWriteFile(oauthPath, fs.readFileSync(sourceOAuth));
-    } else if (fs.existsSync(sourceKeyring)) {
-      try {
-        const parsedKr = JSON.parse(fs.readFileSync(sourceKeyring, 'utf8'));
-        const synthesized = this.synthesizeOAuthCredsFromKeyring(parsedKr);
-        if (synthesized) {
-          const buf = Buffer.from(JSON.stringify(synthesized, null, 2), 'utf8');
-          this.atomicWriteFile(sourceOAuth, buf);
-          this.atomicWriteFile(oauthPath, buf);
-        }
-      } catch {}
-    } else if (fs.existsSync(oauthPath)) {
-      try {
-        fs.unlinkSync(oauthPath);
-      } catch {}
-    }
-
-    this.saveState({ activeProfileId: id, lastUpdated: Date.now() });
-    this.invalidateLiveSessionCache();
-
-    // 3. Non-blocking OS Keyring swap (synthesizing StoredToken JSON from oauth_creds.json
-    // when keyring_credential.json is absent or older so in-place `HasAuthToken` hydration works across all OSes,
-    // while strictly preserving any existing refresh_token and metadata from keyring_credential.json)
-    let keyringPayload: string | null = null;
-    let parsedKrObj: Record<string, any> | null = null;
-    let krExpiryMs = 0;
+    // 2. Inspect profile keyring & oauth snapshots, preferring whichever carries the newer token
+    let parsedSourceKr: Record<string, any> | null = null;
+    let rawSourceKr: string | null = null;
+    let sourceKrExpiryMs = 0;
     if (fs.existsSync(sourceKeyring)) {
       try {
         const rawKr = fs.readFileSync(sourceKeyring, 'utf8');
         const parsedKr = JSON.parse(rawKr);
         if (parsedKr && typeof parsedKr === 'object') {
-          keyringPayload = rawKr;
-          parsedKrObj = parsedKr;
+          rawSourceKr = rawKr;
+          parsedSourceKr = parsedKr;
           if (typeof parsedKr?.token?.expiry === 'string') {
             const parsedMs = Date.parse(parsedKr.token.expiry);
-            if (Number.isFinite(parsedMs)) krExpiryMs = parsedMs;
+            if (Number.isFinite(parsedMs)) sourceKrExpiryMs = parsedMs;
           } else if (typeof parsedKr?.token?.expiry === 'number') {
-            krExpiryMs = parsedKr.token.expiry;
-          }
-        }
-      } catch {}
-    }
-    if (fs.existsSync(sourceOAuth)) {
-      try {
-        const parsedOAuth = JSON.parse(fs.readFileSync(sourceOAuth, 'utf8'));
-        const oauthExpiryMs =
-          typeof parsedOAuth?.expiry_date === 'number' && Number.isFinite(parsedOAuth.expiry_date)
-            ? parsedOAuth.expiry_date
-            : 0;
-        if (!keyringPayload || (oauthExpiryMs > 0 && oauthExpiryMs > krExpiryMs + 1000)) {
-          const synthesizedKr = buildAntigravityCliTokenFromOAuth(
-            parsedOAuth,
-            meta.email,
-            parsedKrObj
-          );
-          if (synthesizedKr) {
-            keyringPayload = synthesizedKr;
-            try {
-              this.atomicWriteFile(sourceKeyring, Buffer.from(synthesizedKr, 'utf8'));
-            } catch {}
+            sourceKrExpiryMs = parsedKr.token.expiry;
           }
         }
       } catch {}
     }
 
+    let parsedSourceOAuth: Record<string, any> | null = null;
+    let rawSourceOAuthBuf: Buffer | null = null;
+    let sourceOAuthExpiryMs = 0;
+    if (fs.existsSync(sourceOAuth)) {
+      try {
+        rawSourceOAuthBuf = fs.readFileSync(sourceOAuth);
+        const parsedO = JSON.parse(rawSourceOAuthBuf.toString('utf8'));
+        if (parsedO && typeof parsedO === 'object') {
+          parsedSourceOAuth = parsedO;
+          if (typeof parsedO?.expiry_date === 'number' && Number.isFinite(parsedO.expiry_date)) {
+            sourceOAuthExpiryMs = parsedO.expiry_date;
+          }
+        }
+      } catch {}
+    }
+
+    const krHasCreds = Boolean(
+      parsedSourceKr?.token &&
+        (parsedSourceKr.token.access_token || parsedSourceKr.token.refresh_token)
+    );
+    const krIsNewerThanOAuth = Boolean(
+      krHasCreds &&
+        (!parsedSourceOAuth ||
+          (sourceKrExpiryMs > 0 && sourceKrExpiryMs > sourceOAuthExpiryMs + 1000))
+    );
+
+    let activeOAuthPayload: Buffer | null = null;
+    if (krIsNewerThanOAuth && parsedSourceKr) {
+      try {
+        const synthesized = this.synthesizeOAuthCredsFromKeyring(parsedSourceKr);
+        if (synthesized) {
+          const buf = Buffer.from(JSON.stringify(synthesized, null, 2), 'utf8');
+          this.atomicWriteFile(sourceOAuth, buf);
+          activeOAuthPayload = buf;
+          parsedSourceOAuth = synthesized;
+          sourceOAuthExpiryMs = synthesized.expiry_date || sourceKrExpiryMs;
+        }
+      } catch {}
+    } else if (rawSourceOAuthBuf) {
+      activeOAuthPayload = rawSourceOAuthBuf;
+    }
+
+    let keyringPayload: string | null = rawSourceKr;
+    if (parsedSourceOAuth) {
+      if (!keyringPayload || (sourceOAuthExpiryMs > 0 && sourceOAuthExpiryMs > sourceKrExpiryMs + 1000)) {
+        const synthesizedKr = buildAntigravityCliTokenFromOAuth(
+          parsedSourceOAuth,
+          meta.email,
+          parsedSourceKr
+        );
+        if (synthesizedKr) {
+          keyringPayload = synthesizedKr;
+          try {
+            this.atomicWriteFile(sourceKeyring, Buffer.from(synthesizedKr, 'utf8'));
+          } catch {}
+        }
+      }
+    }
+
+    // 3. Commit OS Keyring + standalone token store BEFORE flipping active disk JSONs/state.json.
+    // On macOS (`/usr/bin/security`) and Linux (`secret-tool`), keyring writes take ~50-250ms;
+    // committing them first guarantees that the moment any sibling window's CredentialWatcher
+    // wakes on `oauth_creds.json` / `google_accounts.json` / `state.json`, OS Keyring already
+    // holds Account B (preventing stale-Account-A `HasAuthToken` mismatches or fallback resurrection).
+    const geminiDir = path.dirname(oauthPath);
     const standaloneTokenPath = path.join(
-      path.dirname(oauthPath),
+      geminiDir,
       'jetski-standalone-oauth-token'
     );
     if (keyringPayload) {
-      await this.keyring.writeAsync(keyringPayload);
-      if (fs.existsSync(standaloneTokenPath)) {
+      const keyringOk = await this.keyring.writeAsync(keyringPayload);
+      if (
+        fs.existsSync(standaloneTokenPath) ||
+        shouldWriteAntigravityFileTokenStore(geminiDir, keyringOk)
+      ) {
         try {
           this.atomicWriteFile(standaloneTokenPath, Buffer.from(keyringPayload, 'utf8'));
         } catch {}
@@ -932,6 +1629,18 @@ export class Vault {
       }
     }
 
+    // 4. Publish active disk credential stores and vault state atomically
+    if (activeOAuthPayload) {
+      this.atomicWriteFile(oauthPath, activeOAuthPayload);
+    } else if (fs.existsSync(oauthPath)) {
+      try {
+        fs.unlinkSync(oauthPath);
+      } catch {}
+    }
+    this.atomicWriteFile(accountsPath, cleanAccountsPayload);
+    this.saveState({ activeProfileId: id, lastUpdated: Date.now() });
+    this.invalidateLiveSessionCache();
+
     return meta;
   }
 
@@ -941,8 +1650,23 @@ export class Vault {
       fs.rmSync(profileFolder, { recursive: true, force: true });
     }
     const state = this.getState();
-    if (state.activeProfileId === id) {
-      this.saveState({ activeProfileId: null, lastUpdated: Date.now() });
+    const agRail = this.getFailoverRail('antigravity');
+    const inRail = agRail.queue.includes(id);
+    if (state.activeProfileId === id || inRail) {
+      this.saveState({
+        ...(state.activeProfileId === id ? { activeProfileId: null } : {}),
+        ...(inRail
+          ? {
+              failoverRail: {
+                antigravity: {
+                  enabled: agRail.enabled,
+                  queue: agRail.queue.filter((q) => q !== id)
+                }
+              }
+            }
+          : {}),
+        lastUpdated: Date.now()
+      });
     }
     this.invalidateLiveSessionCache();
   }
@@ -996,11 +1720,21 @@ export class Vault {
     if (!fs.existsSync(metaPath)) return;
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ProfileMetadata;
+      const existingUpdatedAt = meta.cachedQuota?.updatedAt ?? 0;
+      const incomingUpdatedAt = cachedQuota.updatedAt ?? 0;
+      if (existingUpdatedAt > 0 && incomingUpdatedAt > 0 && incomingUpdatedAt < existingUpdatedAt) {
+        return;
+      }
       const effectivePlan = meta.planOverride || cachedQuota.plan;
-      const nextQuota: CachedQuotaMetric = {
+      let nextQuota: CachedQuotaMetric = {
         ...cachedQuota,
         plan: effectivePlan
       };
+      if (isUnverifiedPlaceholderProQuota(nextQuota, meta.authStatus, meta.planOverride)) {
+        nextQuota =
+          sanitizeUnverifiedAntigravityQuota(nextQuota, meta.authStatus, meta.planOverride) ||
+          nextQuota;
+      }
       meta.cachedQuota = nextQuota;
       this.atomicWriteFile(metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'));
     } catch {}
@@ -1042,6 +1776,16 @@ export class Vault {
       else delete meta.authErrorMessage;
       if (nextUrl) meta.validationUrl = nextUrl;
       else delete meta.validationUrl;
+      if (
+        health.authStatus === 'unverified' &&
+        isUnverifiedPlaceholderProQuota(meta.cachedQuota, 'unverified', meta.planOverride)
+      ) {
+        meta.cachedQuota = sanitizeUnverifiedAntigravityQuota(
+          meta.cachedQuota,
+          'unverified',
+          meta.planOverride
+        );
+      }
 
       this.atomicWriteFile(metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'));
       return changed;
@@ -1052,6 +1796,24 @@ export class Vault {
 
   public async getActiveSessionRefreshTokenAsync(): Promise<string | null> {
     const oauthPath = getActiveOAuthCredsPath();
+    const geminiDir = path.dirname(oauthPath);
+    const preferStored = shouldWriteAntigravityFileTokenStore(geminiDir, true);
+    const extractStoredRt = (raw: string | null): string | null => {
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.token?.refresh_token) {
+          return String(parsed.token.refresh_token);
+        }
+      } catch {}
+      return null;
+    };
+
+    if (preferStored) {
+      const storedRt = extractStoredRt(await this.readActiveStoredTokenAsync());
+      if (storedRt) return storedRt;
+    }
+
     if (fs.existsSync(oauthPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(oauthPath, 'utf8'));
@@ -1061,14 +1823,9 @@ export class Vault {
       } catch {}
     }
 
-    const keyringRaw = await this.keyring.readAsync();
-    if (keyringRaw) {
-      try {
-        const parsed = JSON.parse(keyringRaw);
-        if (parsed?.token?.refresh_token) {
-          return String(parsed.token.refresh_token);
-        }
-      } catch {}
+    if (!preferStored) {
+      const storedRt = extractStoredRt(await this.readActiveStoredTokenAsync());
+      if (storedRt) return storedRt;
     }
     return null;
   }
@@ -1090,18 +1847,22 @@ export class Vault {
     }
 
     const oauthPath = getActiveOAuthCredsPath();
+    const geminiDir = path.dirname(oauthPath);
+    const preferStored = shouldWriteAntigravityFileTokenStore(geminiDir, true);
     const hasDiskOAuth = fs.existsSync(oauthPath);
-    let diskHasRt = false;
+    let parsedDiskOAuth: any = null;
+    let diskExpiryMs = 0;
     if (hasDiskOAuth) {
       try {
-        const parsedDisk = JSON.parse(fs.readFileSync(oauthPath, 'utf8'));
-        diskHasRt = Boolean(parsedDisk?.refresh_token);
+        parsedDiskOAuth = JSON.parse(fs.readFileSync(oauthPath, 'utf8'));
+        if (typeof parsedDiskOAuth?.expiry_date === 'number' && Number.isFinite(parsedDiskOAuth.expiry_date)) {
+          diskExpiryMs = parsedDiskOAuth.expiry_date;
+        }
       } catch {}
     }
-    const keyringSecret =
-      process.platform !== 'win32' && diskHasRt
-        ? null
-        : await this.keyring.readAsync();
+    // Always read live stored token (OS keyring / standalone fileTokenStorage) across Windows,
+    // macOS, and Linux so tokens rotated inside `agy`'s keyring are never overwritten by stale oauth_creds.json.
+    const keyringSecret = await this.readActiveStoredTokenAsync();
     if (!hasDiskOAuth && !keyringSecret) {
       return false;
     }
@@ -1121,7 +1882,34 @@ export class Vault {
 
     let nextRt: string | null = null;
     let nextAt: string | null = null;
-    if (fs.existsSync(oauthPath)) {
+    let parsedKrObj: any = null;
+    let krExpiryMs = 0;
+    if (keyringSecret) {
+      try {
+        parsedKrObj = JSON.parse(keyringSecret);
+        if (typeof parsedKrObj?.token?.expiry === 'string') {
+          const parsedMs = Date.parse(parsedKrObj.token.expiry);
+          if (Number.isFinite(parsedMs)) krExpiryMs = parsedMs;
+        } else if (typeof parsedKrObj?.token?.expiry === 'number') {
+          krExpiryMs = parsedKrObj.token.expiry;
+        }
+      } catch {}
+    }
+    const storedHasCreds = Boolean(
+      parsedKrObj?.token && (parsedKrObj.token.access_token || parsedKrObj.token.refresh_token)
+    );
+    const krIsNewer = Boolean(
+      storedHasCreds &&
+        (!parsedDiskOAuth || (krExpiryMs > 0 && krExpiryMs > diskExpiryMs + 1000))
+    );
+    if ((preferStored || krIsNewer) && storedHasCreds) {
+      nextRt = parsedKrObj.token.refresh_token ? String(parsedKrObj.token.refresh_token) : null;
+      nextAt = parsedKrObj.token.access_token ? String(parsedKrObj.token.access_token) : null;
+      const synthesized = this.synthesizeOAuthCredsFromKeyring(parsedKrObj);
+      if (synthesized) {
+        this.atomicWriteFile(targetOAuth, Buffer.from(JSON.stringify(synthesized, null, 2), 'utf8'));
+      }
+    } else if (fs.existsSync(oauthPath)) {
       const oauthBuf = fs.readFileSync(oauthPath);
       try {
         const parsedO = JSON.parse(oauthBuf.toString('utf8'));
@@ -1129,18 +1917,21 @@ export class Vault {
         nextAt = parsedO?.access_token ? String(parsedO.access_token) : null;
       } catch {}
       this.atomicWriteFile(targetOAuth, oauthBuf);
-    } else if (keyringSecret) {
-      try {
-        const parsedKr = JSON.parse(keyringSecret);
-        nextRt = parsedKr?.token?.refresh_token ? String(parsedKr.token.refresh_token) : null;
-        nextAt = parsedKr?.token?.access_token ? String(parsedKr.token.access_token) : null;
-        const synthesized = this.synthesizeOAuthCredsFromKeyring(parsedKr);
-        if (synthesized) {
-          this.atomicWriteFile(targetOAuth, Buffer.from(JSON.stringify(synthesized, null, 2), 'utf8'));
-        }
-      } catch {}
+    } else if (storedHasCreds) {
+      nextRt = parsedKrObj.token.refresh_token ? String(parsedKrObj.token.refresh_token) : null;
+      nextAt = parsedKrObj.token.access_token ? String(parsedKrObj.token.access_token) : null;
+      const synthesized = this.synthesizeOAuthCredsFromKeyring(parsedKrObj);
+      if (synthesized) {
+        this.atomicWriteFile(targetOAuth, Buffer.from(JSON.stringify(synthesized, null, 2), 'utf8'));
+      }
     }
-    if (keyringSecret) {
+    const diskIsNewer = Boolean(
+      !preferStored &&
+        !krIsNewer &&
+        parsedDiskOAuth &&
+        (!storedHasCreds || (diskExpiryMs > 0 && diskExpiryMs > krExpiryMs + 1000))
+    );
+    if (keyringSecret && !diskIsNewer) {
       if (!nextRt) {
         try {
           const parsedKr = JSON.parse(keyringSecret);
@@ -1149,22 +1940,33 @@ export class Vault {
         } catch {}
       }
       this.atomicWriteFile(targetKeyring, Buffer.from(keyringSecret, 'utf8'));
-    } else if (fs.existsSync(oauthPath)) {
+    } else if (parsedDiskOAuth || fs.existsSync(oauthPath)) {
       try {
-        const parsedO = JSON.parse(fs.readFileSync(oauthPath, 'utf8'));
+        const parsedO = parsedDiskOAuth || JSON.parse(fs.readFileSync(oauthPath, 'utf8'));
+        let existingStoredToken: any = parsedKrObj || undefined;
+        if (!existingStoredToken && fs.existsSync(targetKeyring)) {
+          try {
+            existingStoredToken = JSON.parse(fs.readFileSync(targetKeyring, 'utf8'));
+          } catch {}
+        }
         const synthesizedKr = buildAntigravityCliTokenFromOAuth(
           parsedO,
-          existing.email && existing.email !== 'Unknown' ? existing.email : live.email
+          existing.email && existing.email !== 'Unknown' ? existing.email : live.email,
+          existingStoredToken
         );
         if (synthesizedKr) {
           this.atomicWriteFile(targetKeyring, Buffer.from(synthesizedKr, 'utf8'));
+        } else if (keyringSecret) {
+          this.atomicWriteFile(targetKeyring, Buffer.from(keyringSecret, 'utf8'));
         }
-      } catch {}
+      } catch {
+        if (keyringSecret) {
+          this.atomicWriteFile(targetKeyring, Buffer.from(keyringSecret, 'utf8'));
+        }
+      }
     }
 
-    const tokensRotated = Boolean(
-      (nextRt && nextRt !== prevRt) || (nextAt && nextAt !== prevAt)
-    );
+    const refreshTokenRotated = Boolean(nextRt && nextRt !== prevRt);
     const metaPath = path.join(profileFolder, 'metadata.json');
     if (fs.existsSync(metaPath)) {
       try {
@@ -1172,7 +1974,22 @@ export class Vault {
         meta.updatedAt = Date.now();
         if (live.tokenExpiryDate) meta.tokenExpiryDate = live.tokenExpiryDate;
         const wasBroken = meta.authStatus === 'revoked' || meta.authStatus === 'expired';
-        if (meta.authStatus !== 'unverified' && (!wasBroken || (tokensRotated && !live.isExpired))) {
+        if (
+          live.authStatus === 'revoked' ||
+          live.authStatus === 'expired' ||
+          live.authStatus === 'unverified'
+        ) {
+          meta.authStatus = live.authStatus;
+          meta.authCheckedAt = Date.now();
+          if (live.authErrorCode) meta.authErrorCode = live.authErrorCode;
+          if (live.authErrorMessage) meta.authErrorMessage = live.authErrorMessage;
+          if (live.authStatus === 'unverified' && live.validationUrl) {
+            meta.validationUrl = live.validationUrl;
+          }
+        } else if (
+          meta.authStatus !== 'unverified' &&
+          (!wasBroken || (refreshTokenRotated && !live.isExpired))
+        ) {
           meta.authStatus = 'ok';
           meta.authCheckedAt = Date.now();
           delete meta.authErrorCode;
@@ -1291,13 +2108,9 @@ export class Vault {
       try {
         const meta = JSON.parse(fs.readFileSync(sourceMeta, 'utf8')) as ProfileMetadata;
         meta.tokenExpiryDate = expiryMs;
-        if (meta.authStatus !== 'unverified') {
-          meta.authStatus = 'ok';
-          meta.authCheckedAt = Date.now();
-          delete meta.authErrorCode;
-          delete meta.authErrorMessage;
-          delete meta.validationUrl;
-        }
+        // Never wipe a busted authStatus ('unverified', 'revoked', 'expired') merely because an
+        // access token minted: Google still mints access tokens for unverified/restricted accounts.
+        // Callers mark authStatus = 'ok' only after Cloud Code models/quota endpoints actually succeed.
         this.atomicWriteFile(sourceMeta, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'));
       } catch {}
     }
@@ -1381,6 +2194,7 @@ export class Vault {
     const tmpPath = `${targetPath}.${unique}.tmp`;
     fs.writeFileSync(tmpPath, data, { mode: 0o600 });
     const retryable = new Set(['EBUSY', 'EPERM', 'EACCES']);
+    const retryDelays = [10, 25, 50];
     try {
       let renamed = false;
       for (let attempt = 0; attempt < 4; attempt++) {
@@ -1392,6 +2206,9 @@ export class Vault {
           if (!retryable.has(err?.code) || attempt === 3) {
             if (!retryable.has(err?.code)) throw err;
             break;
+          }
+          if (attempt < retryDelays.length) {
+            sleepSyncBackoff(retryDelays[attempt]);
           }
         }
       }

@@ -30,20 +30,25 @@ export class CredentialWatcher {
   private homeCodexParentWatcher: fs.FSWatcher | null = null;
   private watchedProfileSubdirs = new Map<string, fs.FSWatcher>();
   private debounceTimer: NodeJS.Timeout | null = null;
+  private metadataDebounceTimer: NodeJS.Timeout | null = null;
   private unmuteTimer: NodeJS.Timeout | null = null;
   private activityDebounceTimer: NodeJS.Timeout | null = null;
   private pendingActivityDirKind: 'conversations' | 'annotations' | null = null;
   private pendingActivityAppDataDir: 'antigravity' | 'antigravity-ide' | undefined;
   private pendingActivityConvIds = new Set<string>();
   private pendingMutedEvent = false;
+  private pendingMutedFast = false;
+  private pendingFastTrigger = false;
   private mutedUntil = 0;
   private disposed = false;
   private started = false;
   private lastWatchedStateActiveKey: string | null = null;
+  private lastWatchedAgyCutSignalKey: string | null = null;
   private readonly startedAt = Date.now();
   private readonly onChangeCallback: () => void;
   private readonly shouldWatchIdeStorage?: () => boolean;
   private readonly onAntigravityActivity?: (info: AntigravityActivityInfo) => void;
+  private readonly onMetadataChanged?: () => void;
   private readonly antigravityActivitySubdirs: Set<string>;
 
   constructor(
@@ -51,12 +56,14 @@ export class CredentialWatcher {
     options?: {
       shouldWatchIdeStorage?: () => boolean;
       onAntigravityActivity?: (info: AntigravityActivityInfo) => void;
+      onMetadataChanged?: () => void;
       antigravityActivitySubdirs?: string[];
     }
   ) {
     this.onChangeCallback = onChange;
     this.shouldWatchIdeStorage = options?.shouldWatchIdeStorage;
     this.onAntigravityActivity = options?.onAntigravityActivity;
+    this.onMetadataChanged = options?.onMetadataChanged;
     this.antigravityActivitySubdirs = new Set(
       options?.antigravityActivitySubdirs && options.antigravityActivitySubdirs.length > 0
         ? options.antigravityActivitySubdirs
@@ -71,6 +78,11 @@ export class CredentialWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.metadataDebounceTimer) {
+      clearTimeout(this.metadataDebounceTimer);
+      this.metadataDebounceTimer = null;
+    }
+    this.pendingFastTrigger = false;
     this.scheduleUnmuteCheck();
   }
 
@@ -88,12 +100,22 @@ export class CredentialWatcher {
       this.unmuteTimer = null;
     }
     const remaining = this.mutedUntil - Date.now();
-    if (remaining <= 0) return;
+    if (remaining <= 0) {
+      if (this.pendingMutedEvent) {
+        const wasFast = this.pendingMutedFast;
+        this.pendingMutedEvent = false;
+        this.pendingMutedFast = false;
+        this.triggerDebounced(wasFast);
+      }
+      return;
+    }
     this.unmuteTimer = setTimeout(() => {
       this.unmuteTimer = null;
       if (this.pendingMutedEvent && Date.now() >= this.mutedUntil) {
+        const wasFast = this.pendingMutedFast;
         this.pendingMutedEvent = false;
-        this.triggerDebounced();
+        this.pendingMutedFast = false;
+        this.triggerDebounced(wasFast);
       }
     }, remaining + 60);
   }
@@ -234,8 +256,7 @@ export class CredentialWatcher {
               if (
                 !name ||
                 name === 'google_accounts.json' ||
-                name === 'oauth_creds.json' ||
-                name === 'antigravity_state.pbtxt'
+                name === 'oauth_creds.json'
               ) {
                 this.triggerDebounced();
               }
@@ -327,7 +348,7 @@ export class CredentialWatcher {
               return;
             }
             const name = filename ? filename.toString().toLowerCase() : '';
-            if (name === 'state.vscdb' || name === 'state.vscdb-wal') {
+            if (!name || name === 'state.vscdb' || name === 'state.vscdb-wal') {
               this.triggerDebounced();
             }
           });
@@ -362,25 +383,62 @@ export class CredentialWatcher {
     const readStateActiveKey = (): string => {
       try {
         const statePath = path.join(charlierDir, 'state.json');
-        if (!fs.existsSync(statePath)) return '|';
+        if (!fs.existsSync(statePath)) return '||0::0:';
         const s = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-        return `${s?.activeProfileId || ''}|${s?.activeCodexProfileId || ''}`;
+        const agRail = s?.failoverRail?.antigravity;
+        const cxRail = s?.failoverRail?.codex;
+        const railKey = [
+          agRail?.enabled ? '1' : '0',
+          Array.isArray(agRail?.queue) ? agRail.queue.join(',') : '',
+          cxRail?.enabled ? '1' : '0',
+          Array.isArray(cxRail?.queue) ? cxRail.queue.join(',') : ''
+        ].join(':');
+        return `${s?.activeProfileId || ''}|${s?.activeCodexProfileId || ''}|${railKey}`;
       } catch {
-        return '|';
+        return '||0::0:';
       }
     };
     this.lastWatchedStateActiveKey = readStateActiveKey();
+    const readAgyCutSignalKey = (): string => {
+      try {
+        const sigPath = path.join(charlierDir, 'antigravity-cut-signal.json');
+        if (!fs.existsSync(sigPath)) return '';
+        const s = JSON.parse(fs.readFileSync(sigPath, 'utf8'));
+        if (!s || typeof s.id !== 'string' || !s.id || s.committed !== true) {
+          return '';
+        }
+        return `${s.id}:${s.committed ? '1' : '0'}`;
+      } catch {
+        return '';
+      }
+    };
+    this.lastWatchedAgyCutSignalKey = readAgyCutSignalKey();
     const attachStateWatcher = () => {
       if (this.disposed || !fs.existsSync(charlierDir)) return;
       try {
         const sw = fs.watch(charlierDir, (_eventType, filename) => {
           const name = filename ? filename.toString().toLowerCase() : '';
+          let fastTrigger = false;
+          let shouldTrigger = false;
+          if (!name || name === 'antigravity-cut-signal.json') {
+            const nextSigKey = readAgyCutSignalKey();
+            if (nextSigKey !== this.lastWatchedAgyCutSignalKey) {
+              this.lastWatchedAgyCutSignalKey = nextSigKey;
+              if (nextSigKey) {
+                shouldTrigger = true;
+                fastTrigger = true;
+              }
+            }
+          }
           if (!name || name === 'state.json') {
             const nextKey = readStateActiveKey();
             if (nextKey !== this.lastWatchedStateActiveKey) {
               this.lastWatchedStateActiveKey = nextKey;
-              this.triggerDebounced();
+              shouldTrigger = true;
             }
+          }
+          if (shouldTrigger) {
+            this.triggerDebounced(fastTrigger);
           }
         });
         this.trackWatcher(sw);
@@ -396,11 +454,64 @@ export class CredentialWatcher {
   }
 
   private watchProfilesDirectory(profilesDir: string): void {
+    const readDirSnapshot = (): string => {
+      try {
+        return fs.readdirSync(profilesDir).sort().join('|');
+      } catch {
+        return '';
+      }
+    };
+    const readMetadataMtimeSnapshot = (): string => {
+      if (!this.onMetadataChanged) return '';
+      try {
+        const entries = fs.readdirSync(profilesDir, { withFileTypes: true });
+        const parts: string[] = [];
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const metaPath = path.join(profilesDir, entry.name, 'metadata.json');
+          try {
+            const st = fs.statSync(metaPath);
+            parts.push(`${entry.name}:${Math.round(st.mtimeMs)}:${st.size}`);
+          } catch {}
+        }
+        return parts.sort().join('|');
+      } catch {
+        return '';
+      }
+    };
+    let lastDirSnapshot = readDirSnapshot();
+    let lastMetadataSnapshot = readMetadataMtimeSnapshot();
     const filterAndTrigger = (_eventType: string, filename: string | Buffer | null) => {
-      if (!filename) return;
-      const name = filename.toString();
+      if (!filename) {
+        const nextSnap = readDirSnapshot();
+        if (nextSnap !== lastDirSnapshot) {
+          lastDirSnapshot = nextSnap;
+          this.triggerDebounced();
+        }
+        if (this.onMetadataChanged) {
+          const nextMetaSnap = readMetadataMtimeSnapshot();
+          if (nextMetaSnap !== lastMetadataSnapshot) {
+            lastMetadataSnapshot = nextMetaSnap;
+            this.triggerMetadataDebounced();
+          }
+        }
+        return;
+      }
+      const name = filename.toString().toLowerCase();
+      if (/(?:^|[\\/])cli-home(?:[\\/]|$)/.test(name)) {
+        return;
+      }
+      if (name.endsWith('metadata.json')) {
+        if (this.onMetadataChanged) {
+          const nextMetaSnap = readMetadataMtimeSnapshot();
+          if (nextMetaSnap !== lastMetadataSnapshot) {
+            lastMetadataSnapshot = nextMetaSnap;
+            this.triggerMetadataDebounced();
+          }
+        }
+        return;
+      }
       if (
-        name.endsWith('metadata.json') ||
         name.endsWith('auth.json') ||
         name.endsWith('oauth_creds.json') ||
         name.endsWith('keyring_credential.json') ||
@@ -409,6 +520,16 @@ export class CredentialWatcher {
       ) {
         return;
       }
+      const nextSnap = readDirSnapshot();
+      if (
+        _eventType === 'change' &&
+        !name.includes('/') &&
+        !name.includes('\\') &&
+        nextSnap === lastDirSnapshot
+      ) {
+        return;
+      }
+      lastDirSnapshot = nextSnap;
       this.triggerDebounced();
     };
 
@@ -512,34 +633,60 @@ export class CredentialWatcher {
     (this.activityDebounceTimer as any)?.unref?.();
   }
 
-  private triggerDebounced(): void {
+  private triggerMetadataDebounced(): void {
+    if (this.disposed || !this.onMetadataChanged) return;
+    if (this.metadataDebounceTimer) {
+      clearTimeout(this.metadataDebounceTimer);
+    }
+    this.metadataDebounceTimer = setTimeout(() => {
+      this.metadataDebounceTimer = null;
+      if (this.disposed) return;
+      this.onMetadataChanged?.();
+    }, 140);
+    (this.metadataDebounceTimer as any)?.unref?.();
+  }
+
+  private triggerDebounced(fast = false): void {
     if (this.disposed) return;
     if (Date.now() < this.mutedUntil) {
       this.pendingMutedEvent = true;
+      this.pendingMutedFast = this.pendingMutedFast || fast;
       this.scheduleUnmuteCheck();
       return;
     }
+    this.pendingFastTrigger = this.pendingFastTrigger || fast;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
-    const delayMs = this.shouldWatchIdeStorage?.() ? 45 : 150;
+    const delayMs = this.pendingFastTrigger || this.shouldWatchIdeStorage?.() ? 45 : 150;
     this.debounceTimer = setTimeout(() => {
+      const wasFast = this.pendingFastTrigger;
+      this.pendingFastTrigger = false;
       if (this.disposed) return;
       if (Date.now() < this.mutedUntil) {
         this.pendingMutedEvent = true;
+        this.pendingMutedFast = this.pendingMutedFast || wasFast;
         this.scheduleUnmuteCheck();
         return;
       }
       this.pendingMutedEvent = false;
+      this.pendingMutedFast = false;
       this.onChangeCallback();
     }, delayMs);
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.pendingMutedEvent = false;
+    this.pendingMutedFast = false;
+    this.pendingFastTrigger = false;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.metadataDebounceTimer) {
+      clearTimeout(this.metadataDebounceTimer);
+      this.metadataDebounceTimer = null;
     }
     if (this.unmuteTimer) {
       clearTimeout(this.unmuteTimer);

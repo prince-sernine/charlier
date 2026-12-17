@@ -745,7 +745,9 @@ test('multi-window isolation & single-window focus hardening: sibling Antigravit
     return Buffer.concat([dataFrame, trailerFrame]);
   };
 
-  // Mock Window A's own local `agy --hub` daemon owning only `conv-window-a` (IDLE)
+  // Mock Window A's own local `agy --hub` daemon owning only `conv-window-a` (starts IDLE, later turns RUNNING)
+  let convWindowAStatus = 'CASCADE_RUN_STATUS_IDLE';
+  let convWindowAModifiedAt = new Date(Date.now() - 120_000).toISOString();
   const serverA = http.createServer((req, res) => {
     if (req.url?.includes('GetAllCascadeTrajectories')) {
       res.writeHead(200, { 'Content-Type': 'application/grpc-web+json' });
@@ -753,8 +755,8 @@ test('multi-window isolation & single-window focus hardening: sibling Antigravit
         grpcWebJsonFrame({
           trajectorySummaries: {
             'conv-window-a': {
-              status: 'CASCADE_RUN_STATUS_IDLE',
-              lastModifiedTime: new Date(Date.now() - 120_000).toISOString(),
+              status: convWindowAStatus,
+              lastModifiedTime: convWindowAModifiedAt,
               workspaces: [{ workspaceFolderAbsoluteUri: 'file:///s:/Projects/WindowA' }]
             }
           }
@@ -830,6 +832,15 @@ test('multi-window isolation & single-window focus hardening: sibling Antigravit
       'Idle annotations/*.pbtxt metadata sync must not hijack Codex'
     );
 
+    // 4b. Idle conversation `.db-wal` flush on Window A's own IDLE trajectory must NOT hijack Codex
+    fs.writeFileSync(path.join(env.vsConvDir, 'conv-window-a.db-wal'), Buffer.from('idle-compaction-flush'));
+    await wait(280);
+    assert.equal(
+      env.lastSelectedProvider(),
+      'codex',
+      'Idle conversations/*.db-wal flush on an IDLE trajectory must not hijack Codex'
+    );
+
     // 5. Background `.gemini/antigravity/brain/` split pane while editing regular `src/app.ts` must NOT hijack Codex
     env.vscode.window.activeTextEditor = {
       document: {
@@ -879,18 +890,117 @@ test('multi-window isolation & single-window focus hardening: sibling Antigravit
       'Unfocused window must ignore tab and terminal focus signals'
     );
 
-    // 7. Genuine focused Antigravity conversation write owned by Window A's local hub DOES flip Window A
+    // 7. Genuine RUNNING focused Antigravity conversation write owned by Window A's local hub DOES flip Window A
+    //    AND persists Window A's VS Code workspaceState so reload restores the active deck independently.
+    convWindowAStatus = 'CASCADE_RUN_STATUS_RUNNING';
+    convWindowAModifiedAt = new Date().toISOString();
     env.vscode.window.state.focused = true;
     fs.writeFileSync(path.join(env.vsConvDir, 'conv-window-a.db-wal'), Buffer.from('window-a-real-turn'));
     await wait(320);
     assert.equal(
       env.lastSelectedProvider(),
       'antigravity',
-      'Genuine focused conversation write owned by Window A local hub must auto-switch to Antigravity'
+      'Genuine RUNNING focused conversation write owned by Window A local hub must auto-switch to Antigravity'
+    );
+    assert.equal(
+      wsMapA.get('charlier.selectedProvider'),
+      'antigravity',
+      'VS Code auto-switch must persist per-window workspaceState across reload'
+    );
+
+    // 8. Focused Codex WebviewPanel tab must NOT be hijacked by an Antigravity Output channel in visibleTextEditors
+    env.vscode.window.activeTextEditor = undefined;
+    env.vscode.window.tabGroups.all = [
+      {
+        isActive: true,
+        activeTab: { label: 'Codex', input: { viewType: 'chatgpt.conversationEditor' } },
+        tabs: []
+      }
+    ];
+    env.emitters.onDidChangeVisibleTextEditors.fire([
+      {
+        document: {
+          uri: {
+            toString: () => 'output:extension-output-google.google-antigravity-#1-Antigravity',
+            scheme: 'output',
+            path: 'extension-output-google.google-antigravity-#1-Antigravity',
+            fsPath: ''
+          }
+        }
+      }
+    ]);
+    await wait(140);
+    assert.equal(
+      env.lastSelectedProvider(),
+      'codex',
+      'Focused Codex WebviewPanel tab must take precedence over non-active visible Antigravity editors'
     );
   } finally {
     process._getActiveHandles = prevGetHandles;
     env.dispose();
     await new Promise((resolve) => serverA.close(resolve));
+  }
+});
+
+test('multi-window provider runtime isolation: global sibling hub_*.json does not trick Codex-only VS Code window into defaulting to Antigravity', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'charlier-prov-iso-'));
+  const home = path.join(root, 'home');
+  const vsDaemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
+  const codexDir = path.join(home, '.codex');
+  fs.mkdirSync(vsDaemonDir, { recursive: true });
+  fs.mkdirSync(codexDir, { recursive: true });
+  // Foreign sibling window has a live hub_*.json on disk while THIS window only has Codex
+  fs.writeFileSync(
+    path.join(vsDaemonDir, 'hub_55555.json'),
+    JSON.stringify({ pid: process.pid, httpPort: 55555, csrfToken: 'foreign' })
+  );
+  fs.writeFileSync(path.join(codexDir, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt' }));
+
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevGetHandles = process._getActiveHandles;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process._getActiveHandles = () => [];
+
+  const vscodeMock = {
+    env: { appName: 'Visual Studio Code' },
+    extensions: {
+      getExtension: (id) => (id === 'openai.chatgpt' ? { id } : undefined)
+    },
+    workspace: { getConfiguration: () => ({ get: (_k, d) => d }) }
+  };
+  const built = await esbuild.build({
+    entryPoints: ['src/providers.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    external: ['vscode'],
+    write: false,
+    logLevel: 'silent'
+  });
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', built.outputFiles[0].text)(
+    (name) => (name === 'vscode' ? vscodeMock : nodeRequire(name)),
+    mod,
+    mod.exports
+  );
+
+  try {
+    assert.equal(
+      mod.exports.PROVIDER_RUNTIME_REGISTRY.antigravity.isRunningOrActive(),
+      false,
+      'Codex-only VS Code window with no local agy handle must not treat sibling hub_*.json as active'
+    );
+    assert.equal(
+      mod.exports.detectDefaultProvider(),
+      'codex',
+      'Codex-only VS Code window must default to codex even when sibling window runs Antigravity'
+    );
+  } finally {
+    process._getActiveHandles = prevGetHandles;
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile;
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
