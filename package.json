@@ -2,7 +2,7 @@
   "name": "charlier",
   "displayName": "Charlier: Antigravity & Codex Account Switcher",
   "description": "Zero-reload Ghost Cuts, Autopilot Relay auto-failover on depletion, and parallel isolated CLI Only terminals for Antigravity & Codex without restarting VS Code. Live quota cockpit, zero npm deps.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "Sernine",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

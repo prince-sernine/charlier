@@ -2,18 +2,21 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { ActiveProviderId, CachedQuotaMetric, LiveSessionInfo, ProfileMetadata } from './types';
+import { ActiveProviderId, AntigravityModelPool, CachedQuotaMetric, LiveSessionInfo, ProfileMetadata } from './types';
 import { formatTimeAgo, healExpiredAntigravityMetric } from './quota';
 import { healExpiredCodexMetric } from './codex';
 import {
   AntigravityPoolWindows,
   BestStandbyRecommendation,
   FAILOVER_DEFAULT_THRESHOLD_PCT,
+  StandbyFailoverReadiness,
+  assessStandbyFailoverReadiness,
   clampFailoverThreshold,
   codexMetricForDisplay,
   formatPlanBadgeLabel,
   isProfileEligibleForFailoverRail,
   percentFromText,
+  pickKnownPlan,
   resolveAntigravityPoolWindows,
   resolveAntigravityPrimaryPools,
   resolveBestStandbyProfile,
@@ -40,6 +43,7 @@ export interface CockpitRenderState {
     failoverEnabled?: boolean;
     failoverQueue?: string[];
     failoverThresholdPct?: number;
+    activeModelPool?: AntigravityModelPool | null;
     pendingDrain?: {
       targetProfileId: string;
       targetProfileName: string;
@@ -65,6 +69,7 @@ export interface CockpitRenderState {
     failoverEnabled?: boolean;
     failoverQueue?: string[];
     failoverThresholdPct?: number;
+    activeModelPool?: AntigravityModelPool | null;
     pendingDrain?: {
       targetProfileId: string;
       targetProfileName: string;
@@ -575,10 +580,12 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       (!isCodex && activeAuthStatus === 'unverified') ||
       (!activeProfile && deck.sessionKind !== 'unsaved');
     const activePlanForRail =
-      activeProfile?.planOverride ||
-      deck.liveMetrics?.plan ||
-      activeProfile?.cachedQuota?.plan ||
-      deck.liveSession.planTier ||
+      pickKnownPlan(
+        activeProfile?.planOverride,
+        deck.liveMetrics?.plan,
+        activeProfile?.cachedQuota?.plan,
+        deck.liveSession.planTier
+      ) ||
       (isCodex && (activeProfile?.authMode === 'apikey' || deck.liveSession.authMode === 'apikey')
         ? 'API_KEY'
         : null);
@@ -689,6 +696,12 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       ? this.renderDrainBanner(state.selectedProvider, pendingDrain)
       : '';
 
+    const activeModelPoolForRail: AntigravityModelPool | null = !isCodex
+      ? activePlanForRail?.toUpperCase() === 'FREE'
+        ? 'gemini'
+        : state.antigravity.activeModelPool ?? null
+      : null;
+
     const relayRailHtml =
       roster.length > 0 || failoverQueue.length > 0
         ? this.renderRelayRail({
@@ -697,6 +710,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
             activeProfile,
             activePlan: activePlanForRail,
             activeAuthMode: activeAuthModeForRail,
+            activeModelPool: activeModelPoolForRail,
             claimedSet,
             enabled: failoverEnabled,
             queue: failoverQueue,
@@ -716,6 +730,17 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
           candidate: p,
           claimedProfileIds: claimedSet
         });
+        const railReadiness = railEligibility.eligible
+          ? assessStandbyFailoverReadiness({
+              provider: state.selectedProvider,
+              candidate: p,
+              thresholdPct: failoverThresholdPct,
+              activeModelPool: activeModelPoolForRail,
+              normalizeCodexMetric: isCodex
+                ? (cm, am) => codexMetricForDisplay(healExpiredCodexMetric(cm), am)
+                : undefined
+            })
+          : undefined;
         return isCodex
           ? this.renderCodexProfileCard(
               p,
@@ -726,6 +751,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
               bestStandby?.profile.id === p.id,
               railRank,
               railEligibility,
+              railReadiness,
               pendingDrain?.targetProfileId === p.id
             )
           : this.renderAntigravityProfileCard(
@@ -738,6 +764,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
               bestStandby?.profile.id === p.id,
               railRank,
               railEligibility,
+              railReadiness,
               pendingDrain?.targetProfileId === p.id,
               Boolean(
                 state.antigravity.pendingDrain &&
@@ -775,7 +802,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
 
   <div class="section-header" data-card-key="section-header">
     <span>${isCodex ? 'Codex Vault' : 'Antigravity Vault'} · ${roster.length} Standby</span>
-    <button class="section-action" data-card-key="refresh-all" data-action="REFRESH_ALL" data-provider="${state.selectedProvider}" title="Refresh both provider vaults" aria-label="Refresh all Antigravity and Codex accounts">↻ Refresh All</button>
+    ${state.antigravity.profiles.length > 0 || state.codex.profiles.length > 0 || state.antigravity.sessionKind !== 'none' || state.codex.sessionKind !== 'none' ? `<button class="section-action" data-card-key="refresh-all" data-action="REFRESH_ALL" data-provider="${state.selectedProvider}" title="Refresh both provider vaults" aria-label="Refresh all Antigravity and Codex accounts">↻ Refresh All</button>` : ''}
   </div>
 
   ${profiles.length >= 6 ? `<div class="vault-search" data-card-key="vault-search"><label for="vault-search">Find an account</label><input id="vault-search" type="text" role="searchbox" autocomplete="off" placeholder="Name or email" aria-controls="accounts-deck" /><div id="search-result-count" class="hero-freshness" aria-live="polite"></div></div>` : ''}
@@ -1382,9 +1409,12 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     const needsVerify = !needsReauth && authStatus === 'unverified';
     const isMutedGauge = needsReauth || needsVerify;
     const rawMetric = liveMetrics || activeProfile?.cachedQuota;
-    const planHint = activeProfile?.planOverride || rawMetric?.plan || null;
+    const planHint = pickKnownPlan(activeProfile?.planOverride, rawMetric?.plan, activeProfile?.cachedQuota?.plan);
     const m = isMutedGauge ? rawMetric : healExpiredAntigravityMetric(rawMetric, planHint);
-    const plan = (activeProfile?.planOverride || m?.plan || 'FREE').toUpperCase();
+    const plan = (
+      pickKnownPlan(activeProfile?.planOverride, m?.plan, activeProfile?.cachedQuota?.plan) ||
+      'UNKNOWN'
+    ).toUpperCase();
     const planClass =
       plan === 'FREE' ? 'free' : plan === 'ULTRA' || plan === 'ULTRA_LITE' ? 'ultra' : '';
     const displayName = activeProfile
@@ -1514,7 +1544,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
           <div class="hero-identity">
             <div class="hero-name-row">
               <span class="hero-name">${escapeHtml(displayName)}</span>
-              <span class="plan-badge ${planClass}">${escapeHtml(formatPlanBadgeLabel(plan))}</span>
+              ${plan !== 'UNKNOWN' && plan !== '--' ? `<span class="plan-badge ${planClass}">${escapeHtml(formatPlanBadgeLabel(plan))}</span>` : ''}
               ${needsReauth ? '<span class="reauth-badge">RE-AUTH</span><span class="stale-badge">STALE</span>' : needsVerify ? '<span class="verify-badge">VERIFY NEEDED</span>' : ''}
               ${isHeroClaimed ? '<span class="claimed-tag" title="Dedicated terminal session also claimed on this profile">CLI CLAIMED</span>' : ''}
             </div>
@@ -1568,22 +1598,31 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     );
     const isApiKey = activeProfile?.authMode === 'apikey' || liveSession.authMode === 'apikey' || m?.plan === 'API_KEY';
     const plan = (
-      activeProfile?.planOverride ||
-      m?.plan ||
-      liveSession.planTier ||
-      (isApiKey ? 'API_KEY' : 'PLUS')
+      pickKnownPlan(
+        activeProfile?.planOverride,
+        m?.plan,
+        activeProfile?.cachedQuota?.plan,
+        liveSession.planTier
+      ) || (isApiKey ? 'API_KEY' : 'UNKNOWN')
     ).toUpperCase();
     const planClass = plan === 'FREE' ? 'free' : plan === 'PRO_MAX' ? 'ultra' : '';
     const displayName = activeProfile
       ? activeProfile.name
-      : (liveSession.email || 'Active').split('@')[0];
+      : isApiKey
+        ? 'OpenAI API Key'
+        : (liveSession.email || 'Active').split('@')[0];
     const displayEmail = activeProfile ? activeProfile.email : liveSession.email || '';
 
     const layout = resolveCodexWindowLayout(m, plan);
     const hasCodexLivePools = layout.has5h || layout.has7d;
     const hasExplicitCodeReview = Boolean(m?.codexCodeReview && m.codexCodeReview !== '--');
     const showIncludedCodeReview =
-      !hasExplicitCodeReview && plan !== 'FREE' && plan !== 'GO' && !isApiKey && hasCodexLivePools;
+      !hasExplicitCodeReview &&
+      plan !== 'FREE' &&
+      plan !== 'GO' &&
+      plan !== 'UNKNOWN' &&
+      !isApiKey &&
+      hasCodexLivePools;
     const linkedReviewVal = layout.has5h ? layout.text5h : layout.text7d;
 
     const wheelsList: string[] = [];
@@ -1726,7 +1765,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
           <div class="hero-identity">
             <div class="hero-name-row">
               <span class="hero-name">${escapeHtml(displayName)}</span>
-              <span class="plan-badge ${planClass}">CODEX · ${escapeHtml(formatPlanBadgeLabel(plan))}</span>
+              <span class="plan-badge ${planClass}">${plan !== 'UNKNOWN' && plan !== '--' ? `CODEX · ${escapeHtml(formatPlanBadgeLabel(plan))}` : 'CODEX'}</span>
               ${needsReauth ? '<span class="reauth-badge">RE-AUTH</span><span class="stale-badge">STALE</span>' : ''}
               ${isHeroClaimed ? '<span class="claimed-tag" title="Dedicated terminal session also claimed on this profile">CLI CLAIMED</span>' : ''}
             </div>
@@ -1803,7 +1842,11 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
         const hasCodexPools = layout.has5h || layout.has7d;
         const hasExplicitReview = Boolean(m?.codexCodeReview && m.codexCodeReview !== '--');
         const showIncludedReview =
-          !hasExplicitReview && plan !== 'FREE' && plan !== 'GO' && hasCodexPools;
+          !hasExplicitReview &&
+          plan !== 'FREE' &&
+          plan !== 'GO' &&
+          plan !== 'UNKNOWN' &&
+          hasCodexPools;
         const linkedReviewVal = layout.has5h ? layout.text5h : layout.text7d;
         const rows: string[] = [];
         if (!layout.has5h && layout.has7d) {
@@ -1860,6 +1903,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
           : resolveAntigravityPoolWindows(m, 'claude');
       const hasStandaloneCarbon =
         plan !== 'FREE' &&
+        plan !== 'UNKNOWN' &&
         Boolean(m?.carbon && m.carbon !== '--' && m.carbon !== 'incl.');
 
       const rows: string[] = [];
@@ -1961,6 +2005,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     activeProfile: ProfileMetadata | null;
     activePlan: string | null;
     activeAuthMode: 'chatgpt' | 'apikey' | null;
+    activeModelPool?: AntigravityModelPool | null;
     claimedSet: ReadonlySet<string>;
     enabled: boolean;
     queue: string[];
@@ -1972,6 +2017,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       activeProfile,
       activePlan,
       activeAuthMode,
+      activeModelPool,
       claimedSet,
       enabled,
       queue,
@@ -1997,19 +2043,32 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     const items = queue
       .map((id) => byId.get(id))
       .filter((p): p is ProfileMetadata => Boolean(p))
-      .map((p) => ({
-        profile: p,
-        elig: isProfileEligibleForFailoverRail({
+      .map((p) => {
+        const elig = isProfileEligibleForFailoverRail({
           provider,
           activeProfile,
           activePlan,
           activeAuthMode,
           candidate: p,
           claimedProfileIds: claimedSet
-        })
-      }));
+        });
+        const readiness = assessStandbyFailoverReadiness({
+          provider,
+          candidate: p,
+          thresholdPct,
+          activeModelPool: provider === 'antigravity' ? activeModelPool ?? null : null,
+          normalizeCodexMetric:
+            provider === 'codex'
+              ? (cm, am) => codexMetricForDisplay(healExpiredCodexMetric(cm), am)
+              : undefined
+        });
+        return { profile: p, elig, readiness };
+      });
 
-    const readyCount = items.filter((it) => it.elig.eligible).length;
+    const readyCount = items.filter((it) => it.elig.eligible && it.readiness.hasHeadroomNow).length;
+    const waitingCount = items.filter(
+      (it) => it.elig.eligible && !it.readiness.hasHeadroomNow
+    ).length;
     const hasSharedCli = items.some((it) => it.elig.sharedCliWarning);
     const hasCliPaused = items.some((it) => it.elig.cliPaused);
 
@@ -2017,28 +2076,59 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       ? '<span class="relay-status-pill is-paused">PAUSED</span>'
       : items.length === 0
         ? '<span class="relay-status-pill is-empty">EMPTY</span>'
-        : readyCount === 0
-          ? '<span class="relay-status-pill is-paused" title="All queued successors are currently paused or incompatible with the active session">PAUSED</span>'
-          : '<span class="relay-status-pill is-armed">ARMED</span>';
+        : readyCount > 0
+          ? '<span class="relay-status-pill is-armed">ARMED</span>'
+          : waitingCount > 0
+            ? '<span class="relay-status-pill is-waiting" title="Queued backups are currently waiting on quota reset or refresh - Autopilot arms automatically once headroom recovers">WAITING</span>'
+            : '<span class="relay-status-pill is-paused" title="All queued successors are currently paused or incompatible with the active session">PAUSED</span>';
 
     const chipsHtml = items
       .map((it, idx) => {
         const id = escapeHtml(it.profile.id);
         const rank = idx + 1;
-        const noteTag = it.elig.sharedCliWarning
-          ? '<span class="relay-chip-note is-warn" title="Active CLI shares this quota pool - may drain before fallback">CLI</span>'
-          : it.elig.cliPaused
-            ? '<span class="relay-chip-note is-paused" title="Paused while Codex CLI terminal is active (protects single-use Refresh Token Rotation) - auto-resumes on CLI exit">PAUSED · CLI</span>'
-            : !it.elig.eligible
-              ? `<span class="relay-chip-note is-skip" title="${escapeHtml(it.elig.reason || 'Skipped for current session')}">SKIP</span>`
-              : '';
+        const isDimmed = !it.elig.eligible || !it.readiness.hasHeadroomNow;
+        const noteTags: string[] = [];
+        if (!it.elig.eligible) {
+          if (it.elig.cliPaused) {
+            noteTags.push(
+              '<span class="relay-chip-note is-paused" title="Paused while Codex CLI terminal is active (protects single-use Refresh Token Rotation) - auto-resumes on CLI exit">PAUSED · CLI</span>'
+            );
+          } else {
+            noteTags.push(
+              `<span class="relay-chip-note is-skip" title="${escapeHtml(it.elig.reason || 'Skipped for current session')}">SKIP</span>`
+            );
+          }
+        } else {
+          if (it.readiness.state === 'waiting') {
+            noteTags.push(
+              `<span class="relay-chip-note is-warn" title="${escapeHtml(it.readiness.detail)}">${escapeHtml(it.readiness.chipLabel || 'WAIT')}</span>`
+            );
+          } else if (it.readiness.state === 'unknown') {
+            noteTags.push(
+              `<span class="relay-chip-note is-check" title="${escapeHtml(it.readiness.detail)}">CHECK</span>`
+            );
+          } else if (
+            it.readiness.state === 'partial-gemini' ||
+            it.readiness.state === 'partial-claude'
+          ) {
+            noteTags.push(
+              `<span class="relay-chip-note is-warn" title="${escapeHtml(it.readiness.detail)}">${escapeHtml(it.readiness.chipLabel || '')}</span>`
+            );
+          }
+          if (it.elig.sharedCliWarning) {
+            noteTags.push(
+              '<span class="relay-chip-note is-warn" title="Active CLI shares this quota pool - may drain before fallback">CLI</span>'
+            );
+          }
+        }
+        const noteTag = noteTags.join('');
         const moveBtns =
           items.length > 1
             ? `<button class="relay-chip-btn" data-action="MOVE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" data-direction="up"${idx === 0 ? ' disabled' : ''} title="Move up" aria-label="Move ${escapeHtml(it.profile.name)} up in Relay Rail">↑</button>` +
               `<button class="relay-chip-btn" data-action="MOVE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" data-direction="down"${idx === items.length - 1 ? ' disabled' : ''} title="Move down" aria-label="Move ${escapeHtml(it.profile.name)} down in Relay Rail">↓</button>`
             : '';
         return `
-      <div class="relay-chip ${!it.elig.eligible ? 'is-dimmed' : ''}" data-card-key="relay-chip-${id}">
+      <div class="relay-chip ${isDimmed ? 'is-dimmed' : ''}" data-card-key="relay-chip-${id}">
         <span class="relay-rank">#${rank}</span>
         <span class="relay-name" title="${escapeHtml(it.profile.email)}">${escapeHtml(it.profile.name)}</span>
         ${noteTag}
@@ -2050,11 +2140,27 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       })
       .join('');
 
-    const infoLine = hasSharedCli
-      ? '<div class="relay-info" data-card-key="relay-info">Active CLI shares this quota pool and is pre-flight checked before fallback.</div>'
-      : hasCliPaused
-        ? '<div class="relay-info" data-card-key="relay-info">CLI-claimed Codex accounts pause automatically to protect single-use Refresh Token Rotation.</div>'
-        : '';
+    const infoParts: string[] = [];
+    if (enabled && readyCount === 0 && waitingCount > 0) {
+      const hasDepletedWaiting = items.some(
+        (it) => it.elig.eligible && it.readiness.state === 'waiting'
+      );
+      infoParts.push(
+        hasDepletedWaiting
+          ? 'Waiting on queued backup quota to recover - Autopilot skips empty backups if active depletes first.'
+          : 'Waiting on queued backup quota to verify - refresh limits to confirm headroom before Autopilot cuts.'
+      );
+    }
+    if (hasSharedCli) {
+      infoParts.push('Active CLI shares this quota pool and is pre-flight checked before fallback.');
+    } else if (hasCliPaused) {
+      infoParts.push(
+        'CLI-claimed Codex accounts pause automatically to protect single-use Refresh Token Rotation.'
+      );
+    }
+    const infoLine = infoParts.length
+      ? `<div class="relay-info" data-card-key="relay-info">${infoParts.join(' ')}</div>`
+      : '';
 
     const bodyHtml =
       items.length > 0
@@ -2082,28 +2188,64 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     provider: ActiveProviderId,
     p: ProfileMetadata,
     railRank: number | null,
-    railEligibility?: import('./quota-values').FailoverEligibilityResult
+    railEligibility?: import('./quota-values').FailoverEligibilityResult,
+    railReadiness?: StandbyFailoverReadiness
   ): string {
-    if (railRank === null && !railEligibility?.eligible) {
-      return '';
-    }
     const id = escapeHtml(p.id);
-    if (railRank !== null) {
-      const paused = Boolean(railEligibility && !railEligibility.eligible);
+    if (railRank === null) {
+      if (!railEligibility?.eligible) {
+        if (!railEligibility?.showDisabledButton) {
+          return '';
+        }
+        const reason = railEligibility.reason || 'Unavailable for Autopilot Relay right now.';
+        return `<button class="btn-relay is-disabled" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" aria-disabled="true" title="${escapeHtml(reason)}" aria-label="${escapeHtml(reason)}">+ Relay</button>`;
+      }
+      if (railReadiness && !railReadiness.hasHeadroomNow) {
+        const reason = railEligibility.sharedCliWarning
+          ? `${railReadiness.detail} Active CLI shares this quota pool.`
+          : railReadiness.detail;
+        return `<button class="btn-relay is-disabled" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" aria-disabled="true" title="${escapeHtml(reason)}" aria-label="${escapeHtml(reason)}">+ Relay</button>`;
+      }
+      if (
+        railReadiness?.state === 'partial-gemini' ||
+        railReadiness?.state === 'partial-claude'
+      ) {
+        const title = railEligibility.sharedCliWarning
+          ? `${railReadiness.detail} Active CLI shares this quota pool.`
+          : railReadiness.detail;
+        return `<button class="btn-relay is-partial" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="Add ${escapeHtml(p.name)} to Autopilot Relay Rail">+ Relay</button>`;
+      }
+      const title = railEligibility?.sharedCliWarning
+        ? 'Add to Autopilot Relay Rail (active CLI shares this quota pool - pre-flight verified before cut)'
+        : 'Add to Autopilot Relay Rail for automatic failover on depletion';
+      return `<button class="btn-relay" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="Add ${escapeHtml(p.name)} to Autopilot Relay Rail">+ Relay</button>`;
+    }
+
+    const ineligible = Boolean(railEligibility && !railEligibility.eligible);
+    if (ineligible) {
       const label = railEligibility?.cliPaused ? `#${railRank} · CLI` : `#${railRank}`;
       const title = railEligibility?.cliPaused
         ? `Queued #${railRank} (paused while Codex CLI is active - protects Refresh Token Rotation). Click to remove.`
-        : paused
-          ? `Queued #${railRank} (${railEligibility?.reason || 'skipped for active session'}). Click to remove.`
-          : railEligibility?.sharedCliWarning
-            ? `Queued #${railRank} on Autopilot Relay (active CLI shares quota pool - pre-flight verified before cut). Click to remove.`
-            : `Queued #${railRank} on Autopilot Relay. Click to remove.`;
-      return `<button class="btn-relay is-queued${paused ? ' is-paused' : ''}" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${label}</button>`;
+        : `Queued #${railRank} (${railEligibility?.reason || 'skipped for active session'}). Click to remove.`;
+      return `<button class="btn-relay is-queued is-paused" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${label}</button>`;
+    }
+    if (railReadiness?.state === 'waiting') {
+      const title = `Queued #${railRank} (${railReadiness.detail}). Click to remove.`;
+      return `<button class="btn-relay is-queued is-paused" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">#${railRank} · Wait</button>`;
+    }
+    if (railReadiness?.state === 'unknown') {
+      const title = `Queued #${railRank} (${railReadiness.detail}). Click to remove.`;
+      return `<button class="btn-relay is-queued is-paused" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">#${railRank} · Check</button>`;
+    }
+    if (railReadiness?.state === 'partial-gemini' || railReadiness?.state === 'partial-claude') {
+      const shortPool = railReadiness.state === 'partial-gemini' ? 'G' : 'C';
+      const title = `Queued #${railRank} (${railReadiness.detail}). Click to remove.`;
+      return `<button class="btn-relay is-queued is-partial" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">#${railRank} · ${shortPool}</button>`;
     }
     const title = railEligibility?.sharedCliWarning
-      ? 'Add to Autopilot Relay Rail (active CLI shares this quota pool - pre-flight verified before cut)'
-      : 'Add to Autopilot Relay Rail for automatic failover on depletion';
-    return `<button class="btn-relay" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="Add ${escapeHtml(p.name)} to Autopilot Relay Rail">+ Relay</button>`;
+      ? `Queued #${railRank} on Autopilot Relay (active CLI shares quota pool - pre-flight verified before cut). Click to remove.`
+      : `Queued #${railRank} on Autopilot Relay. Click to remove.`;
+    return `<button class="btn-relay is-queued" data-action="TOGGLE_FAILOVER_PROFILE" data-provider="${provider}" data-profile-id="${id}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">#${railRank}</button>`;
   }
 
   private renderAntigravityProfileCard(
@@ -2116,6 +2258,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     isNextUp: boolean = false,
     railRank: number | null = null,
     railEligibility?: import('./quota-values').FailoverEligibilityResult,
+    railReadiness?: StandbyFailoverReadiness,
     isDrainQueued: boolean = false,
     isCrossWindowDrain: boolean = false
   ): string {
@@ -2123,9 +2266,9 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     const needsVerify = !needsReauth && p.authStatus === 'unverified';
     const isMutedGauge = needsReauth || needsVerify;
     const rawMetric = isActive && liveMetrics ? liveMetrics : p.cachedQuota;
-    const planHint = p.planOverride || rawMetric?.plan || null;
+    const planHint = pickKnownPlan(p.planOverride, rawMetric?.plan, p.cachedQuota?.plan);
     const m = isMutedGauge ? rawMetric : healExpiredAntigravityMetric(rawMetric, planHint);
-    const plan = (p.planOverride || m?.plan || 'FREE').toUpperCase();
+    const plan = (pickKnownPlan(p.planOverride, m?.plan, p.cachedQuota?.plan) || 'UNKNOWN').toUpperCase();
     const gWin = resolveAntigravityPoolWindows(m, 'gemini');
     const cWin =
       plan === 'FREE'
@@ -2140,6 +2283,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
           : formatTimeAgo(m?.updatedAt);
     const hasStandaloneCarbon =
       plan !== 'FREE' &&
+      plan !== 'UNKNOWN' &&
       Boolean(m?.carbon && m.carbon !== '--' && m.carbon !== 'incl.');
     const id = escapeHtml(p.id);
 
@@ -2151,7 +2295,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
 
     const relayBtn = isActive
       ? ''
-      : this.renderRelayCardButton('antigravity', p, railRank, railEligibility);
+      : this.renderRelayCardButton('antigravity', p, railRank, railEligibility, railReadiness);
 
     const switchBtns = isActive
       ? `<button class="btn-icon btn-drawer-toggle" data-toggle-drawer="${id}" data-provider="antigravity" aria-expanded="false" aria-controls="drawer-${id}">≡ Details</button>`
@@ -2176,13 +2320,17 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
             : isCliReady
               ? '<span class="active-tag">CLI READY</span>'
               : '';
+    const agyPlanBadgeHtml =
+      plan !== 'UNKNOWN' && plan !== '--'
+        ? `<span class="plan-badge ${plan === 'FREE' ? 'free' : plan === 'ULTRA' || plan === 'ULTRA_LITE' ? 'ultra' : ''}">${escapeHtml(formatPlanBadgeLabel(plan))}</span>`
+        : '';
 
     return `
       <div class="account-card tone-${profileTone(p.id)} ${needsReauth ? 'needs-reauth' : needsVerify ? 'needs-verify' : isDrainQueued ? 'is-drain-queued' : isNextUp ? 'is-next-up' : ''}" data-card-key="${id}" data-profile-card data-search="${escapeHtml(`${p.name} ${p.email}`)}">
         <div class="card-top">
           <div class="card-title-group">
             <span class="card-name" title="${escapeHtml(p.email)}">${escapeHtml(p.name)}</span>
-            <span class="plan-badge ${plan === 'FREE' ? 'free' : plan === 'ULTRA' || plan === 'ULTRA_LITE' ? 'ultra' : ''}">${escapeHtml(formatPlanBadgeLabel(plan))}</span>
+            ${agyPlanBadgeHtml}
             ${needsReauth ? '<span class="reauth-badge">RE-AUTH</span><span class="stale-badge">STALE</span>' : needsVerify ? '<span class="verify-badge">VERIFY NEEDED</span>' : ''}
             ${roleTag}
           </div>
@@ -2293,6 +2441,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
     isNextUp: boolean = false,
     railRank: number | null = null,
     railEligibility?: import('./quota-values').FailoverEligibilityResult,
+    railReadiness?: StandbyFailoverReadiness,
     isDrainQueued: boolean = false
   ): string {
     const needsReauth = p.authStatus === 'revoked' || p.authStatus === 'expired';
@@ -2302,9 +2451,8 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       p.authMode
     );
     const plan = (
-      p.planOverride ||
-      m?.plan ||
-      (p.authMode === 'apikey' ? 'API_KEY' : 'PLUS')
+      pickKnownPlan(p.planOverride, m?.plan, p.cachedQuota?.plan) ||
+      (p.authMode === 'apikey' ? 'API_KEY' : 'UNKNOWN')
     ).toUpperCase();
     const layout = resolveCodexWindowLayout(m, plan);
     const isApiKey = p.authMode === 'apikey' || plan === 'API_KEY';
@@ -2338,7 +2486,7 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
 
     const relayBtn = isActive
       ? ''
-      : this.renderRelayCardButton('codex', p, railRank, railEligibility);
+      : this.renderRelayCardButton('codex', p, railRank, railEligibility, railReadiness);
 
     const switchBtns = isActive
       ? `<button class="btn-icon btn-drawer-toggle" data-toggle-drawer="${id}" data-provider="codex" aria-expanded="false" aria-controls="drawer-${id}">≡ Details</button>`
@@ -2369,13 +2517,17 @@ export class CharlierSidebarProvider implements vscode.WebviewViewProvider {
       !isApiKey && m?.codexCreditsBalance
         ? `<span class="credits-tag balance-tag" title="Available Codex credit balance">${escapeHtml(m.codexCreditsBalance)}</span>`
         : '';
+    const codexPlanBadgeHtml =
+      plan !== 'UNKNOWN' && plan !== '--'
+        ? `<span class="plan-badge ${plan === 'FREE' ? 'free' : plan === 'PRO_MAX' ? 'ultra' : ''}">${escapeHtml(formatPlanBadgeLabel(plan))}</span>`
+        : '';
 
     return `
       <div class="account-card tone-${profileTone(p.id)} ${needsReauth ? 'needs-reauth' : isDrainQueued ? 'is-drain-queued' : isNextUp ? 'is-next-up' : ''}" data-card-key="${id}" data-profile-card data-search="${escapeHtml(`${p.name} ${p.email}`)}">
         <div class="card-top">
           <div class="card-title-group">
             <span class="card-name" title="${escapeHtml(p.email)}">${escapeHtml(p.name)}</span>
-            <span class="plan-badge ${plan === 'FREE' ? 'free' : plan === 'PRO_MAX' ? 'ultra' : ''}">${escapeHtml(formatPlanBadgeLabel(plan))}</span>
+            ${codexPlanBadgeHtml}
             ${needsReauth ? '<span class="reauth-badge">RE-AUTH</span><span class="stale-badge">STALE</span>' : ''}
             ${roleTag}
             ${resetCreditTag}

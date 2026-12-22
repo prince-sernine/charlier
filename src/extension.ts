@@ -230,9 +230,10 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   uiController.attachSidebar(sidebarProvider);
 
-  // Initial UI render + tiered focus-aware live telemetry loop
+  // Initial UI render + tiered focus-aware live telemetry loop + real-time Antigravity model stream
   uiController.update().catch(() => {});
   uiController.startAutoRefreshLoop();
+  uiController.startAntigravityStateStream();
 
   // Watcher automatically updates the status bar/cockpit, hot-swaps any local Codex app-server
   // if switched from another window, and probes if a new account logged in externally
@@ -1108,6 +1109,7 @@ export function activate(context: vscode.ExtensionContext): void {
         clearExtensionTimers();
         watcher?.dispose();
         keyring.dispose();
+        quotaService?.dispose();
         codexQuotaService?.dispose();
         uiController?.dispose();
       }
@@ -1119,6 +1121,7 @@ export function deactivate(): void {
   clearExtensionTimers();
   watcher?.dispose();
   keyringInstance?.dispose();
+  quotaService?.dispose();
   codexQuotaService?.dispose();
   uiController?.dispose();
   watcher = null;

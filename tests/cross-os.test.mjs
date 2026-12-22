@@ -648,6 +648,12 @@ test('Cross-OS atomic failover lockfile (wx contention, 15s stale & dead-PID rec
     assert.deepEqual(vault.getFailoverRail('antigravity'), { enabled: true, queue: ['p3'] });
     assert.deepEqual(vault.getFailoverRail('codex'), { enabled: true, queue: ['c2'] });
 
+    // Deleting / pruning the final profile from a rail disarms enabled -> false cleanly
+    vault.deleteProfile('p3');
+    assert.deepEqual(vault.getFailoverRail('antigravity'), { enabled: false, queue: [] });
+    vault.pruneProfileFromFailoverRail('codex', 'c2');
+    assert.deepEqual(vault.getFailoverRail('codex'), { enabled: false, queue: [] });
+
     // 7. AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 (Go strconv.ParseBool parity) + duplicate-profile rail cleanup
     assert.equal(
       mod.exports.shouldWriteAntigravityFileTokenStore(home, true, { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' }, 'win32', false),
@@ -947,6 +953,299 @@ test('QuotaService.fetchLiveSummariesForDaemon falls back to IPv6 ::1 when 127.0
     assert.equal(updates?.['cid-ipv6']?.summary?.notFullyIdle, true);
     assert.equal(updates?.['cid-ipv6']?.summary?.hasRunningSubagents, true);
   } finally {
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('QuotaService.fetchLiveStateForDaemon parses Connect+JSON gzip frame over IPv6 ::1 fallback', async () => {
+  const httpMod = nodeRequire('http');
+  const zlibMod = nodeRequire('zlib');
+  const builtQuota = await esbuild.build({
+    entryPoints: ['src/quota.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    external: ['vscode'],
+    write: false,
+    logLevel: 'silent'
+  });
+  const qMod = { exports: {} };
+  const vscodeMock = {
+    commands: { executeCommand: async () => {} },
+    workspace: { getConfiguration: () => ({ get: (_k, d) => d }), workspaceFolders: [] },
+    MarkdownString: class { value = ''; appendMarkdown(v) { this.value += v; } }
+  };
+  new Function('require', 'module', 'exports', '__dirname', builtQuota.outputFiles[0].text)(
+    (name) => (name === 'vscode' ? vscodeMock : nodeRequire(name)),
+    qMod,
+    qMod.exports,
+    path.resolve('dist')
+  );
+
+  const gzipped = zlibMod.gzipSync(
+    Buffer.from(
+      JSON.stringify({ appState: { lastSelectedAgentModel: 'MODEL_PLACEHOLDER_M535' } }),
+      'utf8'
+    )
+  );
+  const frame = Buffer.alloc(5 + gzipped.length);
+  frame[0] = 0x01; // Connect+JSON compressed data frame
+  frame.writeUInt32BE(gzipped.length, 1);
+  gzipped.copy(frame, 5);
+
+  let seenPath = '';
+  const srv = httpMod.createServer((req, res) => {
+    seenPath = req.url || '';
+    res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+    res.write(frame);
+  });
+
+  let port = 0;
+  try {
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen({ host: '::1', port: 0, ipv6Only: true }, () => {
+        port = srv.address().port;
+        resolve();
+      });
+    });
+  } catch {
+    try { srv.close(); } catch {}
+    return;
+  }
+
+  try {
+    const qs = new qMod.exports.QuotaService();
+    const state = await qs.fetchLiveStateForDaemon({ httpPort: port, csrfToken: 'tok-state-v6' }, 1000);
+    assert.equal(seenPath, '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToState');
+    assert.equal(state?.appState?.lastSelectedAgentModel, 'MODEL_PLACEHOLDER_M535');
+  } finally {
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('QuotaService persistent JetboxSubscribeToState stream pushes instant dropdown flips, locks mid-turn running chat model via GetCascadeTrajectoryGeneratorMetadata, handles parallel Gemini+Claude tabs, and stops cleanly on legacy 404', async () => {
+  const httpMod = nodeRequire('http');
+  const builtQuota = await esbuild.build({
+    entryPoints: ['src/quota.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    external: ['vscode'],
+    write: false,
+    logLevel: 'silent'
+  });
+  const qMod = { exports: {} };
+  const vscodeMock = {
+    commands: { executeCommand: async () => {} },
+    workspace: { getConfiguration: () => ({ get: (_k, d) => d }), workspaceFolders: [] },
+    MarkdownString: class { value = ''; appendMarkdown(v) { this.value += v; } }
+  };
+  new Function('require', 'module', 'exports', '__dirname', builtQuota.outputFiles[0].text)(
+    (name) => (name === 'vscode' ? vscodeMock : nodeRequire(name)),
+    qMod,
+    qMod.exports,
+    path.resolve('dist')
+  );
+
+  const encodeConnectFrame = (obj) => {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+    const frame = Buffer.alloc(5 + payload.length);
+    frame[0] = 0x00;
+    frame.writeUInt32BE(payload.length, 1);
+    payload.copy(frame, 5);
+    return frame;
+  };
+
+  let activeStreamRes = null;
+  let runningTrajs = {};
+  const gmByCascade = {
+    'cid-gem': [
+      { stepIndices: [1, 2], chatModel: { model: 'MODEL_PLACEHOLDER_M402' } }, // Turn 1 (Claude, older)
+      { stepIndices: [11, 12], chatModel: { model: 'MODEL_PLACEHOLDER_M535' } } // Turn 2 (Gemini, > lastUserInputStepIndex=10)
+    ],
+    'cid-cla': [
+      { stepIndices: [6], chatModel: { model: 'MODEL_PLACEHOLDER_M402' } }
+    ],
+    'cid-carb': [
+      { stepIndices: [3], chatModel: { model: 'MODEL_PLACEHOLDER_CARB' } }
+    ]
+  };
+  let legacy404Mode = false;
+  let streamRequests = 0;
+  let gmRequestCountByCascade = {};
+  let delayNextTrajMs = 0;
+
+  const srv = httpMod.createServer((req, res) => {
+    const url = req.url || '';
+    if (url.endsWith('/JetboxSubscribeToState')) {
+      streamRequests++;
+      if (legacy404Mode) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+      activeStreamRes = res;
+      res.write(encodeConnectFrame({ appState: { lastSelectedAgentModel: 'MODEL_PLACEHOLDER_M535' } }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBuf = Buffer.concat(chunks);
+      // queryDaemonRpcWithMeta wraps request JSON in a 5-byte gRPC-Web envelope
+      const jsonText =
+        rawBuf.length >= 5 && rawBuf[0] === 0x00 && rawBuf[5] === 0x7b
+          ? rawBuf.subarray(5).toString('utf8')
+          : rawBuf.toString('utf8');
+      let body = {};
+      try { body = JSON.parse(jsonText); } catch {}
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (url.endsWith('/GetAllCascadeTrajectories')) {
+        const delay = delayNextTrajMs;
+        delayNextTrajMs = 0;
+        const finish = () => res.end(JSON.stringify({ trajectorySummaries: runningTrajs }));
+        if (delay > 0) setTimeout(finish, delay);
+        else finish();
+      } else if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        const cid = body.cascadeId || '';
+        gmRequestCountByCascade[cid] = (gmRequestCountByCascade[cid] || 0) + 1;
+        res.end(JSON.stringify({ generatorMetadata: gmByCascade[cid] || [] }));
+      } else {
+        res.end('{}');
+      }
+    });
+  });
+
+  await new Promise((resolve) => srv.listen({ host: '127.0.0.1', port: 0 }, resolve));
+  const port = srv.address().port;
+  const qs = new qMod.exports.QuotaService();
+  try {
+    const daemon = { httpPort: port, csrfToken: 'tok-stream' };
+    qs.findActiveDaemon = () => daemon;
+    qs.resolveLocalWindowDaemonAsync = async () => daemon;
+    qs.cachedClientModelConfigs = [
+      { label: 'Gemini Neon (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M535' } },
+      { label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M402' } },
+      { label: 'Gemini Carbon (Medium)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_CARB' } }
+    ];
+    qs.cachedSummary = { email: 'sernine@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: Date.now() };
+
+    const seenPools = [];
+    const waitForLen = (n, timeoutMs = 1500) =>
+      new Promise((resolve, reject) => {
+        const start = Date.now();
+        const check = () => {
+          if (seenPools.length >= n) return resolve();
+          if (Date.now() - start > timeoutMs) return reject(new Error(`Expected ${n} pool updates, got ${JSON.stringify(seenPools)}`));
+          setTimeout(check, 15);
+        };
+        check();
+      });
+
+    qs.startStateStream((pool) => seenPools.push(pool));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(streamRequests, 1, 'persistent stream must open once');
+
+    // 1. Idle dropdown flip Gemini -> Claude -> Gemini pushes instantaneously on the SAME open stream
+    activeStreamRes.write(encodeConnectFrame({ appState: { lastSelectedAgentModel: 'MODEL_PLACEHOLDER_M402' } }));
+    await waitForLen(1);
+    assert.equal(seenPools[0], 'claude');
+    assert.equal(qs.getCachedSummary()?.activeModelPool, 'claude');
+
+    activeStreamRes.write(encodeConnectFrame({ appState: { lastSelectedAgentModel: 'MODEL_PLACEHOLDER_M535' } }));
+    await waitForLen(2);
+    assert.equal(seenPools[1], 'gemini');
+
+    // 2. Mid-turn edge case: local chat is RUNNING on Gemini (Turn 2, stepIndices [11,12] > lastUserInputStepIndex=10).
+    //    User flips dropdown to Claude mid-turn -> must stay locked to 'gemini' (zero false WAITING flip)!
+    runningTrajs = {
+      'cid-gem': { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 10, lastModifiedTime: new Date().toISOString() }
+    };
+    activeStreamRes.write(encodeConnectFrame({ appState: { lastSelectedAgentModel: 'MODEL_PLACEHOLDER_M402' } }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(seenPools.length, 2, 'mid-turn dropdown flip to Claude while Gemini chat is running must NOT emit claude');
+    assert.equal(qs.getCachedSummary()?.activeModelPool, 'gemini');
+    assert.equal(qs.getLiveActiveModelPool(), 'gemini');
+
+    // 3. Parallel local tabs running BOTH Gemini and Claude simultaneously -> pool-neutral null!
+    runningTrajs = {
+      'cid-gem': { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 10, lastModifiedTime: new Date().toISOString() },
+      'cid-cla': { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 5, lastModifiedTime: new Date().toISOString() }
+    };
+    await qs.reconcileRunningModelLockNow();
+    await waitForLen(3);
+    assert.equal(seenPools[2], null, 'parallel Gemini + Claude running tabs must resolve pool-neutral null');
+    assert.equal(qs.getCachedSummary()?.activeModelPool, null);
+
+    // 4. Running chats finish (IDLE) -> reconcileRunningModelLockNow snaps immediately to dropdown's 'claude'!
+    runningTrajs = {
+      'cid-gem': { status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 10, lastModifiedTime: new Date().toISOString() }
+    };
+    await qs.reconcileRunningModelLockNow();
+    await waitForLen(4);
+    assert.equal(seenPools[3], 'claude', 'settling to IDLE must snap immediately to the dropdown model (claude)');
+    assert.equal(qs.getCachedSummary()?.activeModelPool, 'claude');
+
+    // 4b. Standalone Carbon running chat caches explicit null and stays pool-neutral without redundant metadata RPCs
+    qs.cachedHasStandaloneCarbonPool = true;
+    runningTrajs = {
+      'cid-carb': { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 2, lastModifiedTime: new Date().toISOString() }
+    };
+    await qs.reconcileRunningModelLockNow();
+    await waitForLen(5);
+    assert.equal(seenPools[4], null, 'standalone Carbon running chat must resolve pool-neutral null');
+    assert.equal(gmRequestCountByCascade['cid-carb'], 1);
+    await qs.reconcileRunningModelLockNow();
+    assert.equal(gmRequestCountByCascade['cid-carb'], 1, 'cached null for standalone Carbon must avoid re-fetching generator metadata');
+    qs.cachedHasStandaloneCarbonPool = false;
+
+    // 4c. Rapid out-of-order flip concurrency guard (modelPoolMutationSeq):
+    //     slow Gemini flip started BEFORE fast Claude flip must NOT overwrite newer Claude state!
+    runningTrajs = {};
+    await qs.reconcileRunningModelLockNow();
+    await waitForLen(6);
+    assert.equal(seenPools[5], 'claude');
+    delayNextTrajMs = 140;
+    const slowGemini = qs.handleStateStreamModelId('MODEL_PLACEHOLDER_M535', daemon);
+    await new Promise((r) => setTimeout(r, 20));
+    const fastClaude = qs.handleStateStreamModelId('MODEL_PLACEHOLDER_M402', daemon);
+    await Promise.all([slowGemini, fastClaude]);
+    assert.equal(qs.getCachedSummary()?.activeModelPool, 'claude', 'older slow flip must never overwrite newer dropdown state');
+
+    // 4d. Missing lastUserInputStepIndex (-1) must NOT cache Turn 1 forever, and metadata error preserves active lock
+    runningTrajs = {
+      'cid-gem': { status: 'CASCADE_RUN_STATUS_RUNNING', lastModifiedTime: new Date().toISOString() }
+    };
+    const lockNoIdx = await qs.resolveRunningLocalCascadeModelLock(daemon, 'claude', 500);
+    assert.equal(lockNoIdx?.pool, 'gemini');
+    assert.equal(qs.cascadeTurnModelCache.has('cid-gem:-1'), false, 'missing lastUserInputStepIndex (-1) must never be cached across turns');
+
+    // 5. Legacy agy <= 1.5.25 returning HTTP 404 stops retrying cleanly (stateStreamUnsupported=true)
+    qs.stopStateStream();
+    legacy404Mode = true;
+    const before404 = streamRequests;
+    qs.startStateStream(() => {});
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(streamRequests, before404 + 1, 'HTTP 404 on legacy agy must not retry');
+    assert.equal(qs.stateStreamUnsupported, true);
+
+    // 6. Codex-only window (!daemon, never connected) stays silent (zero reconnect timer)
+    const qsCodexOnly = new qMod.exports.QuotaService();
+    try {
+      qsCodexOnly.resolveLocalWindowDaemonAsync = async () => null;
+      qsCodexOnly.startStateStream(() => {});
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(qsCodexOnly.stateStreamReconnectTimer, null, 'Codex-only window must stay silent with zero reconnect timers');
+    } finally {
+      qsCodexOnly.dispose();
+    }
+  } finally {
+    qs.dispose();
+    if (activeStreamRes && !activeStreamRes.destroyed) {
+      try { activeStreamRes.end(); } catch {}
+    }
     await new Promise((resolve) => srv.close(() => resolve()));
   }
 });

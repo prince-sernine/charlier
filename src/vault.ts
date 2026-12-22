@@ -1074,7 +1074,7 @@ export class Vault {
     if (!current.queue.includes(profileId)) return false;
     const nextQueue = current.queue.filter((id) => id !== profileId);
     this.setFailoverRail(provider, {
-      enabled: current.enabled,
+      enabled: nextQueue.length > 0 ? current.enabled : false,
       queue: nextQueue
     });
     return true;
@@ -1653,14 +1653,15 @@ export class Vault {
     const agRail = this.getFailoverRail('antigravity');
     const inRail = agRail.queue.includes(id);
     if (state.activeProfileId === id || inRail) {
+      const nextAgQueue = agRail.queue.filter((q) => q !== id);
       this.saveState({
         ...(state.activeProfileId === id ? { activeProfileId: null } : {}),
         ...(inRail
           ? {
               failoverRail: {
                 antigravity: {
-                  enabled: agRail.enabled,
-                  queue: agRail.queue.filter((q) => q !== id)
+                  enabled: nextAgQueue.length > 0 ? agRail.enabled : false,
+                  queue: nextAgQueue
                 }
               }
             }

@@ -516,6 +516,25 @@ body.vscode-high-contrast .hero-watermark, body.vscode-high-contrast-light .hero
   border-color: var(--accent);
   color: var(--accent);
 }
+.btn-relay.is-disabled {
+  opacity: 0.48;
+  border-style: dashed;
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+.btn-relay.is-disabled:hover {
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+}
+.btn-relay.is-partial {
+  border-color: rgba(226, 179, 98, .48);
+  color: var(--quota-amber-text);
+}
+.btn-relay.is-partial:hover {
+  border-color: var(--quota-amber);
+  background: rgba(226, 179, 98, .12);
+  color: var(--quota-amber-text);
+}
 .btn-relay.is-queued {
   border-color: var(--border-active);
   background: var(--accent-soft);
@@ -524,6 +543,11 @@ body.vscode-high-contrast .hero-watermark, body.vscode-high-contrast-light .hero
 }
 .btn-relay.is-queued.is-paused {
   border-color: rgba(226, 179, 98, .48);
+  background: rgba(226, 179, 98, .10);
+  color: var(--quota-amber-text);
+}
+.btn-relay.is-queued.is-partial {
+  border-color: rgba(226, 179, 98, .52);
   background: rgba(226, 179, 98, .10);
   color: var(--quota-amber-text);
 }
@@ -580,7 +604,8 @@ body.vscode-high-contrast .hero-watermark, body.vscode-high-contrast-light .hero
   background: var(--accent-soft);
   color: var(--accent);
 }
-.relay-status-pill.is-paused {
+.relay-status-pill.is-paused,
+.relay-status-pill.is-waiting {
   border-color: rgba(226, 179, 98, .45);
   background: rgba(226, 179, 98, .12);
   color: var(--quota-amber-text);
@@ -690,6 +715,11 @@ body.vscode-high-contrast .hero-watermark, body.vscode-high-contrast-light .hero
   background: rgba(217, 114, 113, .10);
   color: var(--quota-red-text);
 }
+.relay-chip-note.is-check {
+  border-color: var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-muted);
+}
 .relay-chip-btns {
   flex: 0 0 auto;
   display: flex;
@@ -751,6 +781,34 @@ body.vscode-high-contrast-light .relay-toggle.is-on,
 body.vscode-high-contrast-light .relay-status-pill.is-armed,
 body.vscode-high-contrast-light .btn-relay.is-queued {
   border-color: var(--accent);
+}
+body.vscode-light .btn-relay.is-partial,
+body.vscode-light .btn-relay.is-queued.is-paused,
+body.vscode-light .btn-relay.is-queued.is-partial,
+body.vscode-light .relay-status-pill.is-waiting {
+  border-color: rgba(154, 96, 16, .45);
+  background: rgba(154, 96, 16, .09);
+  color: var(--quota-amber-text);
+}
+body.vscode-high-contrast .btn-relay.is-partial,
+body.vscode-high-contrast .btn-relay.is-queued.is-partial,
+body.vscode-high-contrast .relay-status-pill.is-waiting,
+body.vscode-high-contrast-light .btn-relay.is-partial,
+body.vscode-high-contrast-light .btn-relay.is-queued.is-partial,
+body.vscode-high-contrast-light .relay-status-pill.is-waiting {
+  border-color: var(--quota-amber);
+  color: var(--quota-amber-text);
+}
+body.vscode-high-contrast .relay-chip-note.is-check,
+body.vscode-high-contrast-light .relay-chip-note.is-check {
+  border-color: var(--vscode-contrastBorder, var(--border-subtle));
+  color: var(--text-main);
+}
+body.vscode-high-contrast .btn-relay.is-disabled,
+body.vscode-high-contrast-light .btn-relay.is-disabled {
+  opacity: 1;
+  border-style: dashed;
+  color: var(--text-muted);
 }
 .btn-switch { border-color: var(--border-active); background: var(--accent-soft); color: var(--accent); font-weight: 700; }
 .btn-cli-only {

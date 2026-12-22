@@ -16,6 +16,7 @@ import {
   syncAntigravityCliHomeToVault
 } from './cli-isolation';
 import {
+  AntigravityModelPool,
   AuthHealthStatus,
   FailoverRailConfig,
   QuotaSummary,
@@ -26,10 +27,12 @@ import {
 } from './types';
 import { Vault, isPidAliveCrossOs } from './vault';
 import {
+  assessStandbyFailoverReadiness,
   BestStandbyRecommendation,
   canonicalizeGoogleEmail,
   classifyAntigravityCascadeEntry,
   escapeHoverLinkTitle,
+  FAILOVER_DEFAULT_THRESHOLD_PCT,
   formatPlanBadgeLabel,
   getHoverPalette,
   getHoverProviderIconHtml,
@@ -41,10 +44,14 @@ import {
   isProfileEligibleForFailoverRail,
   percentFromFraction,
   percentFromText,
+  pickKnownPlan,
+  quotaMatchesIdentity,
   renderAntigravityMatrixWindowCells,
+  renderFailoverHoverPill,
   renderHoverGaugeCell,
   renderHoverPct,
   renderHoverPill,
+  resolveAntigravityModelPool,
   resolveAntigravityPoolWindows,
   resolveAntigravityPrimaryPools,
   resolveBestStandbyProfile,
@@ -429,7 +436,9 @@ export function classifyGoogleAuthFailure(
       };
     }
 
-    // 5. gRPC UNAUTHENTICATED (16) or PERMISSION_DENIED (7), or HTTP 401/403
+    // 5. gRPC UNAUTHENTICATED (16) or HTTP 401 -> always terminal auth failure.
+    //    For HTTP 403 / PERMISSION_DENIED (7), require explicit auth/eligibility text so a bare
+    //    proxy/WAF/CDN 403 does not falsely turn a healthy profile red (RE-AUTH).
     if (grpcStatus === '16' || errStatusStr === 'UNAUTHENTICATED' || status === 401 || errCodeNum === 401) {
       return {
         authStatus: 'revoked',
@@ -437,21 +446,24 @@ export function classifyGoogleAuthFailure(
         errorMessage: topMsg || 'Session unauthenticated or expired.'
       };
     }
-    if (grpcStatus === '7' || errStatusStr === 'PERMISSION_DENIED' || status === 403 || errCodeNum === 403) {
+    if (
+      (grpcStatus === '7' || errStatusStr === 'PERMISSION_DENIED' || status === 403 || errCodeNum === 403) &&
+      combinedText &&
+      /access denied|not authorized|re-?auth|unauthenticat|account.*(?:restrict|suspend|disabl|inelig|revok|terminat)|eligib/i.test(
+        combinedText
+      )
+    ) {
       return {
         authStatus: 'revoked',
         errorCode: errStatusStr === 'PERMISSION_DENIED' || grpcStatus === '7' ? 'PERMISSION_DENIED' : 'http_403',
         errorMessage: topMsg || 'Account access restricted or re-authentication required.'
       };
     }
-  } else if (status === 401 || status === 403) {
+  } else if (status === 401) {
     return {
       authStatus: 'revoked',
-      errorCode: `http_${status}`,
-      errorMessage:
-        status === 401
-          ? 'Session unauthenticated or expired.'
-          : 'Account access restricted or re-authentication required.'
+      errorCode: 'http_401',
+      errorMessage: 'Session unauthenticated or expired.'
     };
   }
 
@@ -520,11 +532,45 @@ export function formatTimeAgo(timestamp?: number): string {
 
 export class QuotaService {
   private cachedSummary: QuotaSummary | null = null;
+  private cachedClientModelConfigs: ReadonlyArray<{
+    label?: string;
+    modelOrAlias?: { model?: string; alias?: string };
+  }> | null = null;
+  private cachedHasStandaloneCarbonPool = false;
+  private lastDropdownModelId: string | null = null;
+  private lastDropdownModelPool: AntigravityModelPool | null | undefined = undefined;
+  private liveModelPoolEmail: string | null = null;
+  private activeRunningModelPoolOverride: {
+    active: boolean;
+    pool: AntigravityModelPool | null;
+  } | null = null;
+  private cascadeTurnModelCache = new Map<string, AntigravityModelPool | null>();
+  private stateStreamReq: http.ClientRequest | null = null;
+  private stateStreamKey: string | null = null;
+  private lastConnectedStreamKey: string | null = null;
+  private stateStreamConnectedAt = 0;
+  private stateStreamReconnectTimer: NodeJS.Timeout | null = null;
+  private stateStreamBackoffMs = 1500;
+  private stateStreamEverConnected = false;
+  private stateStreamMissingDaemonAttempts = 0;
+  private stateStreamUnsupported = false;
+  private stateStreamUnsupportedKey: string | null = null;
+  private stateStreamDisposed = false;
+  private stateStreamListener: ((pool: AntigravityModelPool | null | undefined) => void) | null = null;
+  private stateStreamSeq = 0;
+  private modelPoolMutationSeq = 0;
+  private lastColdConfigHydrateAt = 0;
+  private runningLockSettleTimer: NodeJS.Timeout | null = null;
+  private runningLockReconcileInFlight = false;
+  private runningLockReconcilePending = false;
+  private runningLockMissingModelMisses = new Map<string, number>();
   private cacheTtlMs = 15000;
   private inFlightPromise: Promise<QuotaSummary | null> | null = null;
   private inFlightEpoch = -1;
   private inactiveRefreshInFlight = new Map<string, Promise<CachedQuotaMetric | null>>();
   private lastInactiveRefreshTime = new Map<string, number>();
+  private lastInactiveErrorAt = new Map<string, number>();
+  private cloudCodeBackoffUntil = 0;
   private cacheEpoch = 0;
   private loggingOutEmail: string | null = null;
   private loggingOutUntil = 0;
@@ -586,6 +632,16 @@ export class QuotaService {
 
   public invalidate(): void {
     this.cachedSummary = null;
+    this.cachedClientModelConfigs = null;
+    this.cachedHasStandaloneCarbonPool = false;
+    this.lastDropdownModelId = null;
+    this.lastDropdownModelPool = undefined;
+    this.liveModelPoolEmail = null;
+    this.activeRunningModelPoolOverride = null;
+    this.cascadeTurnModelCache.clear();
+    this.runningLockMissingModelMisses.clear();
+    this.clearRunningLockSettleWatch();
+    this.modelPoolMutationSeq++;
     this.cacheEpoch++;
     this.inFlightPromise = null;
     this.activeAuthHealth = null;
@@ -593,6 +649,717 @@ export class QuotaService {
 
   public getCachedSummary(): QuotaSummary | null {
     return this.cachedSummary;
+  }
+
+  public getLiveActiveModelPool(activeEmail?: string | null): AntigravityModelPool | null | undefined {
+    if (activeEmail) {
+      if (this.liveModelPoolEmail && !quotaMatchesIdentity(this.liveModelPoolEmail, activeEmail)) {
+        return undefined;
+      }
+      if (!this.liveModelPoolEmail && !this.cachedClientModelConfigs) {
+        return undefined;
+      }
+    }
+    if (this.activeRunningModelPoolOverride?.active) {
+      return this.activeRunningModelPoolOverride.pool;
+    }
+    if (this.lastDropdownModelId !== null && this.lastDropdownModelPool !== undefined) {
+      return this.lastDropdownModelPool;
+    }
+    return undefined;
+  }
+
+  public startStateStream(
+    onActiveModelPoolChanged: (pool: AntigravityModelPool | null | undefined) => void
+  ): void {
+    this.stateStreamListener = onActiveModelPoolChanged;
+    this.stateStreamDisposed = false;
+    this.stateStreamUnsupported = false;
+    this.stateStreamUnsupportedKey = null;
+    this.stateStreamBackoffMs = 1500;
+    this.stateStreamMissingDaemonAttempts = 0;
+    this.ensureStateStreamConnected();
+  }
+
+  public ensureStateStreamConnected(): void {
+    if (this.stateStreamDisposed || !this.stateStreamListener) {
+      return;
+    }
+    const resolveDaemon =
+      typeof (this as any).resolveLocalWindowDaemonAsync === 'function'
+        ? (this as any).resolveLocalWindowDaemonAsync().catch(() => null)
+        : Promise.resolve(this.findActiveDaemon());
+    const seq = ++this.stateStreamSeq;
+    void resolveDaemon.then((daemon: DaemonInfo | null) => {
+      if (seq !== this.stateStreamSeq || this.stateStreamDisposed || !this.stateStreamListener) {
+        return;
+      }
+      if (!daemon) {
+        this.destroyStateStreamSocket();
+        // Keep Codex-only VS Code windows completely silent (zero timers). If we were previously
+        // connected (e.g. agy restarting/respawning >1.5s) or running inside Antigravity IDE host
+        // during cold boot, retry with bounded backoff up to ~60s then stop cleanly.
+        const isAgyHost = (vscode.env?.appName || '').toLowerCase().includes('antigravity');
+        if ((this.stateStreamEverConnected || isAgyHost) && this.stateStreamMissingDaemonAttempts < 6) {
+          this.stateStreamMissingDaemonAttempts++;
+          this.scheduleStateStreamReconnect(seq);
+        }
+        return;
+      }
+      this.stateStreamMissingDaemonAttempts = 0;
+      const key = `${daemon.httpPort}:${daemon.csrfToken}`;
+      if (this.stateStreamUnsupported && this.stateStreamUnsupportedKey === key) {
+        return;
+      }
+      if (this.stateStreamUnsupported && this.stateStreamUnsupportedKey !== key) {
+        // Daemon port/token changed (e.g. live upgrade from agy <= 1.5.25): re-probe cleanly.
+        this.stateStreamUnsupported = false;
+        this.stateStreamUnsupportedKey = null;
+      }
+      if (this.stateStreamReq && this.stateStreamKey === key) {
+        return;
+      }
+      if (this.lastConnectedStreamKey !== null && this.lastConnectedStreamKey !== key) {
+        this.stateStreamBackoffMs = 1500;
+      }
+      this.openPersistentStateStream(daemon, key, seq);
+    });
+  }
+
+  public stopStateStream(): void {
+    this.stateStreamDisposed = true;
+    this.stateStreamSeq++;
+    this.stateStreamListener = null;
+    if (this.stateStreamReconnectTimer) {
+      clearTimeout(this.stateStreamReconnectTimer);
+      this.stateStreamReconnectTimer = null;
+    }
+    this.clearRunningLockSettleWatch();
+    this.destroyStateStreamSocket();
+  }
+
+  public dispose(): void {
+    this.stopStateStream();
+    this.activeRunningModelPoolOverride = null;
+    this.cascadeTurnModelCache.clear();
+  }
+
+  private destroyStateStreamSocket(): void {
+    const req = this.stateStreamReq;
+    this.stateStreamReq = null;
+    this.stateStreamKey = null;
+    if (req) {
+      try {
+        req.destroy();
+      } catch {}
+    }
+  }
+
+  private clearRunningLockSettleWatch(): void {
+    if (this.runningLockSettleTimer) {
+      clearTimeout(this.runningLockSettleTimer);
+      this.runningLockSettleTimer = null;
+    }
+  }
+
+  private scheduleStateStreamReconnect(expectedSeq: number): void {
+    if (
+      this.stateStreamDisposed ||
+      this.stateStreamUnsupported ||
+      !this.stateStreamListener ||
+      expectedSeq !== this.stateStreamSeq
+    ) {
+      return;
+    }
+    if (this.stateStreamReconnectTimer) return;
+    const delay = this.stateStreamBackoffMs;
+    this.stateStreamBackoffMs = Math.min(30_000, Math.round(this.stateStreamBackoffMs * 2));
+    this.stateStreamReconnectTimer = setTimeout(() => {
+      this.stateStreamReconnectTimer = null;
+      if (
+        this.stateStreamDisposed ||
+        this.stateStreamUnsupported ||
+        !this.stateStreamListener
+      ) {
+        return;
+      }
+      this.ensureStateStreamConnected();
+    }, delay);
+    (this.stateStreamReconnectTimer as any)?.unref?.();
+  }
+
+  private openPersistentStateStream(
+    daemon: DaemonInfo,
+    streamKey: string,
+    expectedSeq: number,
+    hostname: '127.0.0.1' | '::1' = '127.0.0.1'
+  ): void {
+    this.destroyStateStreamSocket();
+    if (this.stateStreamReconnectTimer) {
+      clearTimeout(this.stateStreamReconnectTimer);
+      this.stateStreamReconnectTimer = null;
+    }
+    const reqPayload = Buffer.from('{}', 'utf8');
+    const frame = Buffer.alloc(5 + reqPayload.length);
+    frame[0] = 0x00;
+    frame.writeUInt32BE(reqPayload.length, 1);
+    reqPayload.copy(frame, 5);
+
+    const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+    let gotHttpResponse = false;
+    let fallbackTriggered = false;
+    let closed = false;
+
+    let req: http.ClientRequest;
+    try {
+      req = http.request(
+        {
+          hostname,
+          port: daemon.httpPort,
+          path: '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToState',
+          method: 'POST',
+          agent: false,
+          headers: {
+            'Content-Type': 'application/connect+json',
+            'Connect-Protocol-Version': '1',
+            'Connect-Accept-Encoding': 'identity',
+            'x-codeium-csrf-token': daemon.csrfToken,
+            'Content-Length': frame.length
+          }
+        },
+        (res) => {
+          gotHttpResponse = true;
+          if (this.stateStreamReq !== req) {
+            res.resume();
+            return;
+          }
+          if (
+            res.statusCode === 404 ||
+            res.statusCode === 405 ||
+            res.statusCode === 415 ||
+            res.statusCode === 501
+          ) {
+            res.resume();
+            this.stateStreamUnsupported = true;
+            this.stateStreamUnsupportedKey = streamKey;
+            this.destroyStateStreamSocket();
+            return;
+          }
+          if (res.statusCode !== 200) {
+            res.resume();
+            if (!closed) {
+              closed = true;
+              this.destroyStateStreamSocket();
+              this.scheduleStateStreamReconnect(expectedSeq);
+            }
+            return;
+          }
+
+          this.stateStreamConnectedAt = Date.now();
+          this.stateStreamEverConnected = true;
+          this.lastConnectedStreamKey = streamKey;
+          let acc: Buffer = Buffer.alloc(0);
+          res.on('data', (chunk: Buffer) => {
+            if (closed || this.stateStreamDisposed || this.stateStreamReq !== req) return;
+            const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (acc.length + bufChunk.length > MAX_FRAME_BYTES) {
+              closed = true;
+              this.destroyStateStreamSocket();
+              this.scheduleStateStreamReconnect(expectedSeq);
+              return;
+            }
+            acc = acc.length === 0 ? bufChunk : Buffer.concat([acc, bufChunk]);
+            while (acc.length >= 5) {
+              const flags = acc[0];
+              const frameLen = acc.readUInt32BE(1);
+              if (frameLen > MAX_FRAME_BYTES - 5) {
+                closed = true;
+                this.destroyStateStreamSocket();
+                this.scheduleStateStreamReconnect(expectedSeq);
+                return;
+              }
+              if (acc.length < 5 + frameLen) break;
+              let payload = acc.subarray(5, 5 + frameLen);
+              const nextOffset = 5 + frameLen;
+              acc = nextOffset >= acc.length ? Buffer.alloc(0) : acc.subarray(nextOffset);
+              if ((flags & 0x02) !== 0) {
+                try {
+                  const trailerBuf =
+                    (flags & 0x01) !== 0
+                      ? zlib.gunzipSync(payload, { maxOutputLength: MAX_FRAME_BYTES })
+                      : payload;
+                  const trailer = JSON.parse(trailerBuf.toString('utf8'));
+                  if (trailer?.error?.code === 'unimplemented') {
+                    this.stateStreamUnsupported = true;
+                    this.stateStreamUnsupportedKey = streamKey;
+                  }
+                } catch {}
+                closed = true;
+                this.destroyStateStreamSocket();
+                if (!this.stateStreamUnsupported) {
+                  this.scheduleStateStreamReconnect(expectedSeq);
+                }
+                return;
+              }
+              try {
+                if ((flags & 0x01) !== 0) {
+                  payload = zlib.gunzipSync(payload, { maxOutputLength: MAX_FRAME_BYTES });
+                }
+                const parsed = JSON.parse(payload.toString('utf8'));
+                if (this.stateStreamConnectedAt && Date.now() - this.stateStreamConnectedAt >= 10_000) {
+                  this.stateStreamBackoffMs = 1500;
+                }
+                const modelId =
+                  parsed?.appState?.lastSelectedAgentModel ||
+                  parsed?.appState?.last_selected_agent_model ||
+                  null;
+                if (typeof modelId === 'string' && modelId.trim()) {
+                  void this.handleStateStreamModelId(modelId.trim(), daemon);
+                }
+              } catch {}
+            }
+          });
+          const onStreamClosed = () => {
+            if (closed) return;
+            closed = true;
+            if (this.stateStreamReq === req) {
+              if (this.stateStreamConnectedAt && Date.now() - this.stateStreamConnectedAt >= 10_000) {
+                this.stateStreamBackoffMs = 1500;
+              }
+              this.destroyStateStreamSocket();
+              this.scheduleStateStreamReconnect(expectedSeq);
+            }
+          };
+          res.on('end', onStreamClosed);
+          res.on('close', onStreamClosed);
+          res.on('error', onStreamClosed);
+        }
+      );
+    } catch {
+      if (hostname === '127.0.0.1') {
+        this.openPersistentStateStream(daemon, streamKey, expectedSeq, '::1');
+      } else {
+        this.scheduleStateStreamReconnect(expectedSeq);
+      }
+      return;
+    }
+
+    this.stateStreamReq = req;
+    this.stateStreamKey = streamKey;
+    req.on('socket', (sock) => {
+      try {
+        sock.setKeepAlive?.(true, 30_000);
+        (sock as any)?.unref?.();
+      } catch {}
+    });
+    req.on('error', () => {
+      if (closed) return;
+      closed = true;
+      if (this.stateStreamReq !== req) return;
+      if (!gotHttpResponse && hostname === '127.0.0.1' && !fallbackTriggered) {
+        fallbackTriggered = true;
+        this.openPersistentStateStream(daemon, streamKey, expectedSeq, '::1');
+        return;
+      }
+      this.destroyStateStreamSocket();
+      this.scheduleStateStreamReconnect(expectedSeq);
+    });
+    req.write(frame);
+    req.end();
+  }
+
+  private resolveDropdownPoolForModelId(modelId: string): AntigravityModelPool | null | undefined {
+    const resolved = resolveAntigravityModelPool(modelId, this.cachedClientModelConfigs, {
+      hasStandaloneCarbonPool: this.cachedHasStandaloneCarbonPool
+    });
+    if (resolved !== null) {
+      return resolved;
+    }
+    // Only return explicit pool-neutral `null` when clientModelConfigs is loaded (e.g. standalone Carbon).
+    // When clientModelConfigs is absent (cold start / GetUserStatus failure), leave undefined so
+    // lastBurnedAntigravityPool / defaultModelPool fallbacks remain intact.
+    return this.cachedClientModelConfigs ? null : undefined;
+  }
+
+  private async resolveRunningLocalCascadeModelLock(
+    daemon: DaemonInfo,
+    fallbackDropdownPool?: AntigravityModelPool | null,
+    budgetMs = 700
+  ): Promise<{ active: boolean; pool: AntigravityModelPool | null } | null> {
+    const deadline = Date.now() + Math.max(80, budgetMs);
+    const trajRes = await this.queryDaemonRpcWithMeta<any>(
+      daemon,
+      '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories',
+      {},
+      Math.max(80, deadline - Date.now())
+    ).catch(() => null);
+    const summaries = trajRes?.data?.trajectorySummaries;
+    if (!summaries || typeof summaries !== 'object') {
+      return null;
+    }
+
+    const runningEntries: Array<[string, any]> = [];
+    for (const [cid, sum] of Object.entries<any>(summaries)) {
+      if (!sum || typeof sum !== 'object') continue;
+      const status = String(sum.status || '').toUpperCase();
+      if (status.includes('RUNNING') || status.includes('GENERATING')) {
+        runningEntries.push([cid, sum]);
+      }
+    }
+    if (runningEntries.length === 0) {
+      return null;
+    }
+
+    runningEntries.sort((a, b) => {
+      const ta = Date.parse(String(a[1]?.lastModifiedTime || '')) || 0;
+      const tb = Date.parse(String(b[1]?.lastModifiedTime || '')) || 0;
+      return tb - ta;
+    });
+
+    const topRunning = runningEntries.slice(0, 4);
+    const gmBudgetMs = Math.max(80, deadline - Date.now());
+    const resolvedPerCascade = await Promise.all(
+      topRunning.map(
+        async ([cascadeId, sum]): Promise<{
+          pool: AntigravityModelPool | null;
+          explicitNull: boolean;
+        }> => {
+          const userStepIdx =
+            typeof sum.lastUserInputStepIndex === 'number' ? sum.lastUserInputStepIndex : -1;
+          const canCacheTurn = userStepIdx >= 0;
+          const cacheKey = `${cascadeId}:${userStepIdx}`;
+          if (canCacheTurn && this.cascadeTurnModelCache.has(cacheKey)) {
+            const cached = this.cascadeTurnModelCache.get(cacheKey) ?? null;
+            return { pool: cached, explicitNull: cached === null };
+          }
+          if (canCacheTurn && (this.runningLockMissingModelMisses.get(cacheKey) || 0) >= 3) {
+            return { pool: fallbackDropdownPool ?? null, explicitNull: false };
+          }
+
+          const gmRes = await this.queryDaemonRpcWithMeta<any>(
+            daemon,
+            '/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata',
+            { cascadeId },
+            gmBudgetMs,
+            8 * 1024 * 1024
+          ).catch(() => null);
+          if (!gmRes || gmRes.status !== 200) {
+            return { pool: fallbackDropdownPool ?? null, explicitNull: false };
+          }
+          const gmList = Array.isArray(gmRes?.data?.generatorMetadata)
+            ? gmRes.data.generatorMetadata
+            : [];
+          let chosenEntry: any = null;
+          if (gmList.length > 0) {
+            if (userStepIdx >= 0) {
+              for (let i = gmList.length - 1; i >= 0; i--) {
+                const entry = gmList[i];
+                const indices = Array.isArray(entry?.stepIndices) ? entry.stepIndices : [];
+                if (indices.some((idx: any) => typeof idx === 'number' && idx > userStepIdx)) {
+                  chosenEntry = entry;
+                  break;
+                }
+              }
+            } else {
+              chosenEntry = gmList[gmList.length - 1];
+            }
+          }
+
+          const rawModel =
+            chosenEntry?.chatModel?.model ||
+            chosenEntry?.chatModel?.modelOrAlias?.model ||
+            chosenEntry?.model ||
+            null;
+          if (rawModel) {
+            this.runningLockMissingModelMisses.delete(cacheKey);
+            const resolved = resolveAntigravityModelPool(rawModel, this.cachedClientModelConfigs, {
+              hasStandaloneCarbonPool: this.cachedHasStandaloneCarbonPool
+            });
+            const explicitNull = resolved === null && Boolean(this.cachedClientModelConfigs);
+            // Cache explicit null (e.g. standalone Carbon) when clientModelConfigs is loaded so
+            // we do not re-download generatorMetadata every 2.5s or misattribute Carbon to fallback.
+            if (canCacheTurn && (resolved !== null || explicitNull)) {
+              this.cascadeTurnModelCache.set(cacheKey, resolved);
+              if (this.cascadeTurnModelCache.size > 24) {
+                const oldestKey = this.cascadeTurnModelCache.keys().next().value;
+                if (oldestKey !== undefined) {
+                  this.cascadeTurnModelCache.delete(oldestKey);
+                }
+              }
+            }
+            return { pool: resolved, explicitNull };
+          }
+
+          // Brand-new turn before its first generatorMetadata step lands (~200ms window):
+          // honor the fallback dropdown model and cap retries after 3 misses (~7.5s).
+          if (canCacheTurn) {
+            const misses = (this.runningLockMissingModelMisses.get(cacheKey) || 0) + 1;
+            this.runningLockMissingModelMisses.set(cacheKey, misses);
+            if (this.runningLockMissingModelMisses.size > 24) {
+              const oldestMiss = this.runningLockMissingModelMisses.keys().next().value;
+              if (oldestMiss !== undefined) this.runningLockMissingModelMisses.delete(oldestMiss);
+            }
+          }
+          return { pool: fallbackDropdownPool ?? null, explicitNull: false };
+        }
+      )
+    );
+
+    const pools = new Set<AntigravityModelPool>();
+    let hasExplicitNull = false;
+    for (const entry of resolvedPerCascade) {
+      if (entry.pool) pools.add(entry.pool);
+      else if (entry.explicitNull) hasExplicitNull = true;
+    }
+
+    if (pools.size >= 2 || hasExplicitNull) {
+      // Parallel local tabs running mixed pools, or standalone Carbon: stay pool-neutral.
+      return { active: true, pool: null };
+    }
+    if (pools.size === 1) {
+      return { active: true, pool: Array.from(pools)[0] };
+    }
+    return null;
+  }
+
+  private armRunningLockSettleWatch(daemon: DaemonInfo): void {
+    if (this.stateStreamDisposed || this.runningLockSettleTimer) return;
+    this.runningLockSettleTimer = setTimeout(() => {
+      this.runningLockSettleTimer = null;
+      void this.reconcileRunningModelLockForDaemon(daemon, false);
+    }, 2500);
+    (this.runningLockSettleTimer as any)?.unref?.();
+  }
+
+  private async reconcileRunningModelLockForDaemon(
+    daemon: DaemonInfo,
+    allowEngage = false
+  ): Promise<void> {
+    if (this.stateStreamDisposed) {
+      return;
+    }
+    if (this.runningLockReconcileInFlight) {
+      if (allowEngage) {
+        this.runningLockReconcilePending = true;
+      }
+      return;
+    }
+    if (!allowEngage && !this.activeRunningModelPoolOverride?.active) {
+      return;
+    }
+    this.clearRunningLockSettleWatch();
+    this.runningLockReconcileInFlight = true;
+    const epochAtStart = this.cacheEpoch;
+    const mutSeqAtStart = this.modelPoolMutationSeq;
+    try {
+      const nextLock = await this.resolveRunningLocalCascadeModelLock(
+        daemon,
+        this.activeRunningModelPoolOverride?.pool ?? this.lastDropdownModelPool ?? null
+      );
+      if (
+        epochAtStart !== this.cacheEpoch ||
+        mutSeqAtStart !== this.modelPoolMutationSeq ||
+        this.stateStreamDisposed
+      ) {
+        if (!this.stateStreamDisposed && this.activeRunningModelPoolOverride?.active) {
+          this.armRunningLockSettleWatch(daemon);
+        }
+        return;
+      }
+
+      const prevEffective =
+        this.cachedSummary?.activeModelPool !== undefined
+          ? this.cachedSummary.activeModelPool
+          : this.getLiveActiveModelPool();
+      if (nextLock) {
+        this.activeRunningModelPoolOverride = nextLock;
+        if (this.cachedSummary) {
+          this.cachedSummary = { ...this.cachedSummary, activeModelPool: nextLock.pool };
+        }
+        if (nextLock.pool !== prevEffective) {
+          this.stateStreamListener?.(nextLock.pool);
+        }
+        this.armRunningLockSettleWatch(daemon);
+      } else {
+        const hadLock = Boolean(this.activeRunningModelPoolOverride?.active);
+        this.activeRunningModelPoolOverride = null;
+        this.clearRunningLockSettleWatch();
+        if (hadLock) {
+          const snapped = this.lastDropdownModelPool;
+          if (this.cachedSummary && this.lastDropdownModelId !== null && snapped !== undefined) {
+            this.cachedSummary = { ...this.cachedSummary, activeModelPool: snapped };
+            if (snapped !== prevEffective) {
+              this.stateStreamListener?.(snapped);
+            }
+          } else if (this.cachedSummary && this.cachedSummary.activeModelPool !== undefined) {
+            const { activeModelPool: _cleared, ...rest } = this.cachedSummary;
+            this.cachedSummary = rest;
+            this.stateStreamListener?.(undefined);
+          }
+        }
+      }
+    } finally {
+      this.runningLockReconcileInFlight = false;
+      if (this.runningLockReconcilePending && !this.stateStreamDisposed) {
+        this.runningLockReconcilePending = false;
+        void this.reconcileRunningModelLockForDaemon(daemon, true);
+      }
+    }
+  }
+
+  public async reconcileRunningModelLockNow(): Promise<void> {
+    if (this.stateStreamDisposed) return;
+    const daemon =
+      typeof (this as any).resolveLocalWindowDaemonAsync === 'function'
+        ? await (this as any).resolveLocalWindowDaemonAsync().catch(() => null)
+        : this.findActiveDaemon();
+    if (!daemon) return;
+    if (this.stateStreamListener && !this.stateStreamReq && !this.stateStreamUnsupported) {
+      this.ensureStateStreamConnected();
+    }
+    await this.reconcileRunningModelLockForDaemon(daemon, true);
+  }
+
+  private async handleStateStreamModelId(
+    modelId: string,
+    daemon: DaemonInfo
+  ): Promise<void> {
+    if (this.stateStreamDisposed) return;
+    const epochAtStart = this.cacheEpoch;
+    const mutSeq = ++this.modelPoolMutationSeq;
+    const prevDropdown = this.lastDropdownModelPool;
+
+    if (
+      !this.cachedClientModelConfigs &&
+      /^MODEL_PLACEHOLDER_/i.test(modelId) &&
+      Date.now() - this.lastColdConfigHydrateAt >= 15_000
+    ) {
+      // Cold start before first GetUserStatus cached clientModelConfigs: hydrate once (15s cooldown).
+      this.lastColdConfigHydrateAt = Date.now();
+      await this.getQuotaSummary(false).catch(() => null);
+      if (
+        epochAtStart !== this.cacheEpoch ||
+        mutSeq !== this.modelPoolMutationSeq ||
+        this.stateStreamDisposed
+      ) {
+        return;
+      }
+    }
+
+    const nextDropdown = this.resolveDropdownPoolForModelId(modelId);
+    const unchangedDropdown =
+      modelId === this.lastDropdownModelId &&
+      nextDropdown === prevDropdown &&
+      !this.activeRunningModelPoolOverride?.active;
+
+    this.lastDropdownModelId = modelId;
+    this.lastDropdownModelPool = nextDropdown;
+    if (unchangedDropdown && this.cachedSummary?.activeModelPool === nextDropdown) {
+      return;
+    }
+
+    const lock = await this.resolveRunningLocalCascadeModelLock(
+      daemon,
+      prevDropdown ?? nextDropdown ?? null
+    );
+    if (
+      epochAtStart !== this.cacheEpoch ||
+      mutSeq !== this.modelPoolMutationSeq ||
+      this.stateStreamDisposed
+    ) {
+      return;
+    }
+
+    const prevEffective =
+      this.cachedSummary?.activeModelPool !== undefined
+        ? this.cachedSummary.activeModelPool
+        : this.getLiveActiveModelPool();
+    let effectivePool: AntigravityModelPool | null | undefined;
+    if (lock) {
+      this.activeRunningModelPoolOverride = lock;
+      effectivePool = lock.pool;
+      this.armRunningLockSettleWatch(daemon);
+    } else {
+      this.activeRunningModelPoolOverride = null;
+      this.clearRunningLockSettleWatch();
+      effectivePool = nextDropdown;
+    }
+
+    if (effectivePool !== undefined && this.cachedSummary) {
+      this.cachedSummary = { ...this.cachedSummary, activeModelPool: effectivePool };
+    } else if (!lock && effectivePool === undefined && this.cachedSummary && this.cachedSummary.activeModelPool !== undefined) {
+      const { activeModelPool: _cleared, ...rest } = this.cachedSummary;
+      this.cachedSummary = rest;
+    }
+    if (effectivePool !== undefined && effectivePool !== prevEffective) {
+      this.stateStreamListener?.(effectivePool);
+    }
+  }
+
+  /**
+   * Lightweight `<5ms` on-demand active model family refresh (`JetboxSubscribeToState`) so
+   * clicking `+ Relay` or running `Test Autopilot Relay Cut` right after flipping Gemini <-> Claude
+   * in the Antigravity model dropdown reflects the newly selected pool without waiting for the 15s quota TTL,
+   * while still honoring any active local running chat's locked model family.
+   */
+  public async refreshActiveModelPoolFast(timeoutMs = 200): Promise<AntigravityModelPool | null> {
+    if (!this.cachedSummary) return null;
+    const daemon =
+      typeof (this as any).resolveLocalWindowDaemonAsync === 'function'
+        ? await (this as any).resolveLocalWindowDaemonAsync().catch(() => null)
+        : this.findActiveDaemon();
+    if (!daemon) return this.cachedSummary.activeModelPool ?? null;
+    const deadline = Date.now() + Math.max(100, timeoutMs);
+    const epochAtStart = this.cacheEpoch;
+    const mutSeqAtStart = this.modelPoolMutationSeq;
+    const liveState = await this.fetchLiveStateForDaemon(daemon, timeoutMs).catch(() => null);
+    if (
+      epochAtStart !== this.cacheEpoch ||
+      mutSeqAtStart !== this.modelPoolMutationSeq ||
+      !this.cachedSummary
+    ) {
+      return null;
+    }
+    const selectedAgentModelId =
+      liveState?.appState?.lastSelectedAgentModel ||
+      liveState?.appState?.last_selected_agent_model ||
+      null;
+    if (!selectedAgentModelId) {
+      return this.cachedSummary.activeModelPool ?? null;
+    }
+    const mutSeq = ++this.modelPoolMutationSeq;
+    const prevDropdown = this.lastDropdownModelPool;
+    const nextDropdown = this.resolveDropdownPoolForModelId(selectedAgentModelId);
+    this.lastDropdownModelId = selectedAgentModelId;
+    this.lastDropdownModelPool = nextDropdown;
+
+    const remainingBudgetMs = Math.max(100, deadline - Date.now());
+    const lock = await this.resolveRunningLocalCascadeModelLock(
+      daemon,
+      this.activeRunningModelPoolOverride?.pool ?? prevDropdown ?? nextDropdown ?? null,
+      remainingBudgetMs
+    );
+    if (
+      epochAtStart !== this.cacheEpoch ||
+      mutSeq !== this.modelPoolMutationSeq ||
+      !this.cachedSummary
+    ) {
+      return null;
+    }
+
+    const effectivePool = lock ? lock.pool : nextDropdown;
+    if (lock) {
+      this.activeRunningModelPoolOverride = lock;
+      this.armRunningLockSettleWatch(daemon);
+    } else {
+      this.activeRunningModelPoolOverride = null;
+      this.clearRunningLockSettleWatch();
+    }
+    if (effectivePool !== undefined) {
+      this.cachedSummary = { ...this.cachedSummary, activeModelPool: effectivePool };
+      return effectivePool;
+    }
+    return this.cachedSummary.activeModelPool ?? null;
   }
 
   public invalidateSummaryIfOlderThan(updatedAt: number): boolean {
@@ -618,8 +1385,9 @@ export class QuotaService {
     }
 
     const epochAtStart = this.cacheEpoch;
+    const mutSeqAtStart = this.modelPoolMutationSeq;
     this.inFlightEpoch = epochAtStart;
-    const promise = this.fetchFromDaemon(forceRefresh)
+    const promise = this.fetchFromDaemon(forceRefresh, epochAtStart)
       .then((summary) => {
         // A switch or invalidate() happened mid-flight: this answer belongs to the previous account.
         if (epochAtStart !== this.cacheEpoch) {
@@ -637,7 +1405,16 @@ export class QuotaService {
           if (isTransientEmpty) {
             return this.cachedSummary;
           }
-          this.cachedSummary = summary;
+          let mergedSummary = summary;
+          if (this.modelPoolMutationSeq !== mutSeqAtStart || summary.activeModelPool === undefined) {
+            // A real-time dropdown push updated activeModelPool while fetchFromDaemon was in flight,
+            // OR fetchLiveStateForDaemon timed out on a busy daemon: preserve the known live pool.
+            const fresherPool = this.getLiveActiveModelPool(summary.email);
+            if (fresherPool !== undefined) {
+              mergedSummary = { ...summary, activeModelPool: fresherPool };
+            }
+          }
+          this.cachedSummary = mergedSummary;
           if (summary.email && summary.authStatus === 'unverified') {
             this.activeAuthHealth = {
               email: summary.email,
@@ -1159,17 +1936,15 @@ export class QuotaService {
   }
 
   /**
-   * Reads the initial Connect+JSON snapshot frame from `JetboxSubscribeToSummaries` and
-   * closes the stream immediately. Unlike `GetAllCascadeTrajectories` (which computes raw
-   * summaries without `ActivitySnapshot`), `JetboxSubscribeToSummaries` exposes `agy`'s
-   * authoritative per-hub `notFullyIdle` (`Running || HasRunningSubagents || NonDaemonBgTasks
-   * || HasPendingMessages`, cleanly excluding indefinite `isDaemon` servers) and
-   * `hasRunningSubagents` flags, catching idle parents during subagent handoff gaps too.
+   * Cross-OS loopback Connect+JSON first-frame stream reader (`127.0.0.1` -> `::1` fallback,
+   * bounded gunzip, immediate socket teardown). Shared by `JetboxSubscribeToSummaries` and
+   * `JetboxSubscribeToState` so neither touches disk files (`antigravity_state.pbtxt`).
    */
-  private async fetchLiveSummariesForDaemon(
+  private async fetchConnectStreamFirstFrameForDaemon(
     daemon: DaemonInfo,
+    rpcPath: string,
     timeoutMs = 700
-  ): Promise<Record<string, any> | null> {
+  ): Promise<any | null> {
     const jsonBody = Buffer.from('{}', 'utf8');
     const frame = Buffer.alloc(5 + jsonBody.length);
     frame[0] = 0;
@@ -1179,11 +1954,11 @@ export class QuotaService {
     const attemptHost = (
       hostname: '127.0.0.1' | '::1',
       hostTimeoutMs: number
-    ): Promise<{ updates: Record<string, any> | null; connError?: boolean }> =>
+    ): Promise<{ parsed: any | null; connError?: boolean }> =>
       new Promise((resolve) => {
         let settled = false;
         const done = (
-          val: { updates: Record<string, any> | null; connError?: boolean },
+          val: { parsed: any | null; connError?: boolean },
           req?: http.ClientRequest
         ) => {
           if (settled) return;
@@ -1198,7 +1973,8 @@ export class QuotaService {
         };
 
         let req: http.ClientRequest | undefined;
-        const timer = setTimeout(() => done({ updates: null }, req), hostTimeoutMs);
+        let gotHttpResponse = false;
+        const timer = setTimeout(() => done({ parsed: null }, req), hostTimeoutMs);
         (timer as any)?.unref?.();
 
         try {
@@ -1206,7 +1982,7 @@ export class QuotaService {
             {
               hostname,
               port: daemon.httpPort,
-              path: '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries',
+              path: rpcPath,
               method: 'POST',
               agent: false,
               headers: {
@@ -1219,9 +1995,10 @@ export class QuotaService {
               timeout: hostTimeoutMs
             },
             (res) => {
+              gotHttpResponse = true;
               if (res.statusCode !== 200) {
                 res.resume();
-                done({ updates: null }, req);
+                done({ parsed: null }, req);
                 return;
               }
               const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
@@ -1234,7 +2011,7 @@ export class QuotaService {
                 const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 totalBytes += bufChunk.length;
                 if (totalBytes > MAX_BUFFER_BYTES) {
-                  done({ updates: null }, req);
+                  done({ parsed: null }, req);
                   return;
                 }
                 chunks.push(bufChunk);
@@ -1251,14 +2028,14 @@ export class QuotaService {
                   frameFlags = header[0];
                   frameLen = header.readUInt32BE(1);
                   if (frameLen > MAX_BUFFER_BYTES - 5) {
-                    done({ updates: null }, req);
+                    done({ parsed: null }, req);
                     return;
                   }
                 }
                 if (totalBytes < 5 + frameLen) return;
                 if ((frameFlags & 0x02) !== 0) {
                   // Connect end-of-stream error/trailer frame
-                  done({ updates: null }, req);
+                  done({ parsed: null }, req);
                   return;
                 }
                 try {
@@ -1268,35 +2045,73 @@ export class QuotaService {
                     payload = zlib.gunzipSync(payload, { maxOutputLength: MAX_BUFFER_BYTES });
                   }
                   const parsed = JSON.parse(payload.toString('utf8'));
-                  const updates =
-                    parsed && typeof parsed.updates === 'object' && parsed.updates !== null
-                      ? parsed.updates
-                      : null;
-                  done({ updates }, req);
+                  done({ parsed }, req);
                 } catch {
-                  done({ updates: null }, req);
+                  done({ parsed: null }, req);
                 }
               });
-              res.on('end', () => done({ updates: null }, req));
-              res.on('close', () => done({ updates: null }, req));
-              res.on('error', () => done({ updates: null }, req));
+              res.on('end', () => done({ parsed: null }, req));
+              res.on('close', () => done({ parsed: null }, req));
+              res.on('error', () => done({ parsed: null }, req));
             }
           );
-          req.on('error', () => done({ updates: null, connError: true }, req));
-          req.on('timeout', () => done({ updates: null }, req));
+          req.on('error', () => done({ parsed: null, connError: !gotHttpResponse }, req));
+          req.on('timeout', () => done({ parsed: null }, req));
           req.write(frame);
           req.end();
         } catch {
-          done({ updates: null, connError: true }, req);
+          done({ parsed: null, connError: true }, req);
         }
       });
 
+    const deadline = Date.now() + timeoutMs;
     const first = await attemptHost('127.0.0.1', timeoutMs);
     if (first.connError) {
-      const fallback = await attemptHost('::1', timeoutMs);
-      return fallback.updates;
+      const remainingMs = deadline - Date.now();
+      const fallbackTimeoutMs = Math.max(remainingMs, Math.min(timeoutMs, 250));
+      const fallback = await attemptHost('::1', fallbackTimeoutMs);
+      return fallback.parsed;
     }
-    return first.updates;
+    return first.parsed;
+  }
+
+  /**
+   * Reads the initial Connect+JSON snapshot frame from `JetboxSubscribeToSummaries` and
+   * closes the stream immediately. Unlike `GetAllCascadeTrajectories` (which computes raw
+   * summaries without `ActivitySnapshot`), `JetboxSubscribeToSummaries` exposes `agy`'s
+   * authoritative per-hub `notFullyIdle` (`Running || HasRunningSubagents || NonDaemonBgTasks
+   * || HasPendingMessages`, cleanly excluding indefinite `isDaemon` servers) and
+   * `hasRunningSubagents` flags, catching idle parents during subagent handoff gaps too.
+   */
+  private async fetchLiveSummariesForDaemon(
+    daemon: DaemonInfo,
+    timeoutMs = 700
+  ): Promise<Record<string, any> | null> {
+    const parsed = await this.fetchConnectStreamFirstFrameForDaemon(
+      daemon,
+      '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries',
+      timeoutMs
+    );
+    return parsed && typeof parsed.updates === 'object' && parsed.updates !== null
+      ? parsed.updates
+      : null;
+  }
+
+  /**
+   * Reads the initial Connect+JSON snapshot frame from `JetboxSubscribeToState` to inspect
+   * `appState.lastSelectedAgentModel` over loopback RPC (zero disk reads on
+   * `antigravity_state.pbtxt`, safe across Windows, macOS, and Linux; returns null cleanly on
+   * legacy `agy <= 1.5.25` hubs without `JetboxSubscribeToState`).
+   */
+  private async fetchLiveStateForDaemon(
+    daemon: DaemonInfo,
+    timeoutMs = 500
+  ): Promise<any | null> {
+    return this.fetchConnectStreamFirstFrameForDaemon(
+      daemon,
+      '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToState',
+      timeoutMs
+    );
   }
 
   private async fetchBackgroundTasksForDaemon(
@@ -2698,7 +3513,8 @@ export class QuotaService {
     daemon: DaemonInfo,
     rpcPath: string,
     payload: any,
-    timeoutMs = 2500
+    timeoutMs = 2500,
+    maxResponseBytes?: number
   ): Promise<DaemonRpcResult<T>> {
     const jsonPayload = JSON.stringify(payload);
     const payloadBuf = Buffer.from(jsonPayload, 'utf8');
@@ -2741,8 +3557,25 @@ export class QuotaService {
             }
 
             const chunks: Buffer[] = [];
-            res.on('data', (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            let totalBytes = 0;
+            let overflowed = false;
+            res.on('data', (c: Buffer) => {
+              if (overflowed) return;
+              const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+              totalBytes += buf.length;
+              if (maxResponseBytes && totalBytes > maxResponseBytes) {
+                overflowed = true;
+                chunks.length = 0;
+                req.destroy();
+                return;
+              }
+              chunks.push(buf);
+            });
             res.on('end', () => {
+              if (overflowed) {
+                resolve({ data: null, status, grpcStatus: headerGrpcStatus, grpcMessage: headerGrpcMessage });
+                return;
+              }
               const full = Buffer.concat(chunks);
               let offset = 0;
               let rawJson = '';
@@ -2876,68 +3709,97 @@ export class QuotaService {
 
     const userTierId = (userTier?.id || '').toLowerCase().trim();
     const userTierName = (userTier?.name || '').toLowerCase().trim();
+    const normTierId = userTierId.replace(/_/g, '-');
+    const normTierName = userTierName.replace(/_/g, '-');
     const rawPlanName = (planInfo?.planName || '').toLowerCase().trim();
     const teamsTier = (planInfo?.teamsTier || '').toUpperCase().trim();
 
     // 1. Authoritative Google userTier / paidTier checks (from LoadCodeAssist / fetchLicenses)
-    if (userTierId || userTierName) {
+    if (normTierId || normTierName) {
       if (
-        userTierId === 'free-tier' ||
-        userTierId.includes('free') ||
-        userTierName.includes('starter') ||
-        userTierName.includes('free')
+        normTierId === 'free-tier' ||
+        normTierId === 'unlicensed-tier' ||
+        normTierId === 'legacy-tier' ||
+        normTierId.includes('free') ||
+        normTierName.includes('free')
       ) {
         return 'FREE';
       }
       if (
-        userTierId === 'g1-ultra-lite-tier' ||
-        userTierId.includes('ultra-lite') ||
-        userTierId.includes('ultra_lite') ||
-        userTierName.includes('ultra lite') ||
-        userTierName.includes('ultra-lite') ||
+        normTierId === 'g1-ultra-lite-tier' ||
+        normTierId.includes('ultra-lite') ||
+        normTierName.includes('ultra lite') ||
+        normTierName.includes('ultra-lite') ||
         teamsTier.includes('ULTRA_LITE')
       ) {
         return 'ULTRA_LITE';
       }
       if (
-        userTierId.includes('ultra') ||
-        userTierName.includes('ultra') ||
+        normTierId.includes('ultra') ||
+        normTierName.includes('ultra') ||
         teamsTier.includes('ULTRA') ||
         teamsTier.includes('ULTIMATE')
       ) {
         return 'ULTRA';
       }
       if (
-        userTierId.includes('enterprise') ||
-        userTierName.includes('enterprise') ||
-        userTierId.includes('business_agent_platform') ||
-        userTierId.includes('business-paygo') ||
+        normTierId.includes('enterprise') ||
+        normTierName.includes('enterprise') ||
+        normTierId.includes('business-agent-platform') ||
+        normTierId.includes('business-paygo') ||
+        normTierId === 'gcp-ge-paygo-tier' ||
+        normTierId === 'googler-tier' ||
+        normTierId === 'googler-dogfood-tier' ||
+        normTierId === 'aida-tier' ||
         teamsTier.includes('ENTERPRISE')
       ) {
         return 'ENTERPRISE';
       }
       if (
-        /(?:^|[-_\s])pro(?:$|[-_\s])/.test(userTierId) ||
-        /(?:^|[-_\s])pro(?:$|[-_\s])/.test(userTierName) ||
-        userTierId.includes('premium') ||
-        userTierName.includes('premium')
+        /(?:^|[-_\s])pro(?:$|[-_\s])/.test(normTierId) ||
+        /(?:^|[-_\s])pro(?:$|[-_\s])/.test(normTierName) ||
+        normTierId.includes('premium') ||
+        normTierName.includes('premium') ||
+        normTierId.includes('ai-expanded-access')
       ) {
         return 'PRO';
       }
       if (
-        userTierId.includes('team') ||
-        userTierName.includes('team') ||
-        userTierId === 'standard-tier' ||
-        userTierId.endsWith('-standard-tier') ||
-        userTierName === 'standard'
+        /(?:^|[-_\s])edu(?:$|[-_\s])/.test(normTierId) ||
+        /(?:^|[-_\s])edu(?:$|[-_\s])/.test(normTierName)
+      ) {
+        return 'EDU';
+      }
+      if (
+        /(?:^|[-_\s])plus(?:$|[-_\s])/.test(normTierId) ||
+        /(?:^|[-_\s])plus(?:$|[-_\s])/.test(normTierName)
+      ) {
+        return 'PLUS';
+      }
+      if (
+        normTierId.includes('team') ||
+        normTierName.includes('team') ||
+        normTierId === 'standard-tier' ||
+        normTierId.endsWith('-standard-tier') ||
+        normTierId.includes('-standard-') ||
+        normTierName === 'standard' ||
+        normTierId.startsWith('ws-paygo-') ||
+        normTierId.startsWith('ge-business-') ||
+        normTierId === 'ge-essentials-tier' ||
+        normTierId.startsWith('ge-workspace-business-') ||
+        normTierId.startsWith('gcp-ge-frontline-')
       ) {
         return 'TEAM';
       }
-      if (userTierId.includes('plus') || userTierName.includes('plus')) {
-        return 'PLUS';
-      }
-      if (userTierId === 'go-tier' || userTierId.includes('go-tier') || userTierName === 'go') {
+      if (
+        normTierId === 'go-tier' ||
+        /(?:^|[-_\s])go-tier$/.test(normTierId) ||
+        normTierName === 'go'
+      ) {
         return 'GO';
+      }
+      if (normTierName.includes('starter')) {
+        return 'FREE';
       }
     }
 
@@ -3109,11 +3971,23 @@ export class QuotaService {
     };
   }
 
-  private async fetchFromDaemon(forceRefresh: boolean): Promise<QuotaSummary | null> {
-    const daemon = this.findActiveDaemon();
+  private async fetchFromDaemon(
+    forceRefresh: boolean,
+    epochAtStart?: number
+  ): Promise<QuotaSummary | null> {
+    const hasLocalResolver = typeof (this as any).resolveLocalWindowDaemonAsync === 'function';
+    const localDaemon = hasLocalResolver
+      ? await (this as any).resolveLocalWindowDaemonAsync().catch(() => null)
+      : null;
+    const daemon = localDaemon || this.findActiveDaemon();
     if (!daemon) return null;
+    const ownsLocalModelStream = Boolean(localDaemon) || !hasLocalResolver;
+    const shouldForceDaemonRefresh =
+      forceRefresh ||
+      !this.cachedSummary ||
+      Date.now() - this.cachedSummary.fetchedAt >= this.cacheTtlMs;
 
-    const [statusMeta, quotaMeta] = await Promise.all([
+    const [statusMeta, quotaMeta, liveState] = await Promise.all([
       this.queryDaemonRpcWithMeta<any>(
         daemon,
         '/exa.language_server_pb.LanguageServerService/GetUserStatus',
@@ -3122,11 +3996,11 @@ export class QuotaService {
       this.queryDaemonRpcWithMeta<any>(
         daemon,
         '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary',
-        // QuotaService already gates daemon calls with its own 15s TTL; always pass
-        // force_refresh: true when hitting `agy` so `agy` does not serve minutes-stale
-        // internal 5h/7d cache values.
-        { force_refresh: true }
-      )
+        shouldForceDaemonRefresh ? { force_refresh: true } : {}
+      ),
+      ownsLocalModelStream
+        ? this.fetchLiveStateForDaemon(daemon, 250).catch(() => null)
+        : Promise.resolve(null)
     ]);
 
     const statusRes = statusMeta.data;
@@ -3325,12 +4199,86 @@ export class QuotaService {
       };
     }
 
+    const clientModelConfigs = statusRes?.userStatus?.cascadeModelConfigData?.clientModelConfigs;
+    const hasStandaloneCarbonPool = effectiveGroups.some((g) =>
+      (g.displayName || '').toLowerCase().includes('carbon')
+    );
+    const sameEpoch = epochAtStart === undefined || epochAtStart === this.cacheEpoch;
+    const effectiveConfigs = Array.isArray(clientModelConfigs)
+      ? clientModelConfigs
+      : sameEpoch
+        ? this.cachedClientModelConfigs
+        : null;
+    if (sameEpoch) {
+      if (Array.isArray(clientModelConfigs)) {
+        this.cachedClientModelConfigs = clientModelConfigs;
+      }
+      this.cachedHasStandaloneCarbonPool = hasStandaloneCarbonPool;
+    }
+    const selectedAgentModelId =
+      liveState?.appState?.lastSelectedAgentModel ||
+      liveState?.appState?.last_selected_agent_model ||
+      null;
+    const defaultOverrideModelId =
+      statusRes?.userStatus?.cascadeModelConfigData?.defaultOverrideModelConfig?.modelOrAlias?.model ||
+      statusRes?.userStatus?.cascadeModelConfigData?.defaultOverrideModelConfig?.modelOrAlias?.alias ||
+      null;
+    const dropdownModelPool: AntigravityModelPool | null | undefined = selectedAgentModelId
+      ? (() => {
+          const resolved = resolveAntigravityModelPool(selectedAgentModelId, effectiveConfigs, {
+            hasStandaloneCarbonPool
+          });
+          if (resolved !== null) return resolved;
+          return effectiveConfigs ? null : undefined;
+        })()
+      : undefined;
+    const defaultModelPool = resolveAntigravityModelPool(
+      defaultOverrideModelId,
+      effectiveConfigs,
+      { hasStandaloneCarbonPool }
+    );
+    let activeModelPool: AntigravityModelPool | null | undefined = dropdownModelPool;
+    if (sameEpoch) {
+      if (ownsLocalModelStream && userEmail) {
+        this.liveModelPoolEmail = userEmail;
+      }
+      if (ownsLocalModelStream && selectedAgentModelId) {
+        const mutSeqAtLockStart = this.modelPoolMutationSeq;
+        const prevDropdown = this.lastDropdownModelPool;
+        const lock = await this.resolveRunningLocalCascadeModelLock(
+          daemon,
+          this.activeRunningModelPoolOverride?.pool ?? prevDropdown ?? dropdownModelPool ?? null,
+          500
+        );
+        if (
+          (epochAtStart === undefined || epochAtStart === this.cacheEpoch) &&
+          mutSeqAtLockStart === this.modelPoolMutationSeq
+        ) {
+          this.lastDropdownModelId = selectedAgentModelId;
+          this.lastDropdownModelPool = dropdownModelPool;
+          if (lock) {
+            this.activeRunningModelPoolOverride = lock;
+            activeModelPool = lock.pool;
+            this.armRunningLockSettleWatch(daemon);
+          } else {
+            this.activeRunningModelPoolOverride = null;
+            this.clearRunningLockSettleWatch();
+          }
+        }
+      }
+      if (this.stateStreamListener && !this.stateStreamDisposed) {
+        this.ensureStateStreamConnected();
+      }
+    }
+
     return {
       email: userEmail,
       tier,
       planTier,
       groups: effectiveGroups,
       hasArgonGroup,
+      ...(activeModelPool !== undefined ? { activeModelPool } : {}),
+      ...(defaultModelPool ? { defaultModelPool } : {}),
       ...(effectiveUnverified
         ? {
             authStatus: 'unverified' as const,
@@ -3429,7 +4377,24 @@ export class QuotaService {
         : process.platform === 'linux'
           ? 'X11; Linux x86_64'
           : 'Windows NT 10.0; Win64; x64';
-    return `Mozilla/5.0 (${osToken}) Antigravity/1.13.0`;
+    return `Mozilla/5.0 (${osToken}) Antigravity/1.14.0`;
+  }
+
+  private recordCloudCodeRateLimit(retryAfterHeader: string | string[] | undefined): void {
+    let backoffMs = 30_000;
+    const raw = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
+    if (typeof raw === 'string' && raw.trim()) {
+      const secs = Number(raw.trim());
+      if (Number.isFinite(secs) && secs > 0) {
+        backoffMs = Math.min(120_000, Math.max(5_000, secs * 1000));
+      } else {
+        const untilMs = Date.parse(raw.trim());
+        if (Number.isFinite(untilMs) && untilMs > Date.now()) {
+          backoffMs = Math.min(120_000, Math.max(5_000, untilMs - Date.now()));
+        }
+      }
+    }
+    this.cloudCodeBackoffUntil = Math.max(this.cloudCodeBackoffUntil, Date.now() + backoffMs);
   }
 
   private postCloudCodeJson<T>(
@@ -3458,6 +4423,9 @@ export class QuotaService {
           res.on('end', () => {
             const raw = Buffer.concat(chunks).toString('utf8');
             const status = res.statusCode || 0;
+            if (status === 429) {
+              this.recordCloudCodeRateLimit(res.headers['retry-after']);
+            }
             try {
               resolve({ status, data: JSON.parse(raw) as T });
             } catch {
@@ -3499,6 +4467,9 @@ export class QuotaService {
           res.on('end', () => {
             const raw = Buffer.concat(chunks).toString('utf8');
             const status = res.statusCode || 0;
+            if (status === 429) {
+              this.recordCloudCodeRateLimit(res.headers['retry-after']);
+            }
             try {
               resolve({ status, data: JSON.parse(raw) as T });
             } catch {
@@ -3557,9 +4528,20 @@ export class QuotaService {
     force = false
   ): Promise<CachedQuotaMetric | null> {
     const now = Date.now();
-    const lastTime = this.lastInactiveRefreshTime.get(profile.id) || 0;
+    if (!force && this.cloudCodeBackoffUntil > now) {
+      return profile.cachedQuota || null;
+    }
+    const isBrokenProfile = isAntigravityAuthGateStatus(profile.authStatus);
+    const lastTime = Math.max(
+      this.lastInactiveRefreshTime.get(profile.id) || 0,
+      !isBrokenProfile ? profile.cachedQuota?.updatedAt || 0 : 0
+    );
     if (!force && now - lastTime < 45000 && profile.cachedQuota) {
       return profile.cachedQuota;
+    }
+    const lastErrAt = this.lastInactiveErrorAt.get(profile.id) || 0;
+    if (!force && now - lastErrAt < 20000) {
+      return profile.cachedQuota || null;
     }
 
     const existingPromise = this.inactiveRefreshInFlight.get(profile.id);
@@ -3567,6 +4549,7 @@ export class QuotaService {
       return existingPromise;
     }
 
+    const prevRecordedRefresh = this.lastInactiveRefreshTime.get(profile.id) || 0;
     const task = (async (): Promise<CachedQuotaMetric | null> => {
       const isClaimed = Boolean(this.claimedProfileIdsProvider?.().has(profile.id));
       if (!isClaimed) {
@@ -3984,8 +4967,7 @@ export class QuotaService {
         : undefined;
       let gemini7dReset = healedCached?.gemini7dReset;
       let gemini7d: string | undefined =
-        (gemini7dReset && healedCached?.gemini7d && healedCached.gemini7d !== '--') ||
-        healedCached?.gemini7d === '100%'
+        healedCached?.gemini7d && healedCached.gemini7d !== '--'
           ? healedCached.gemini7d
           : undefined;
       let hasLiveGeminiModels = false;
@@ -4044,7 +5026,10 @@ export class QuotaService {
           const isWeeklyHorizon =
             matchesKnown7dReset ||
             (Number.isFinite(resetMs) && resetMs - Date.now() > FIVE_HOUR_MAX_HORIZON_MS) ||
-            (planTier === 'FREE' && !hadCachedGemini5h && Boolean(healedCached?.gemini7d));
+            ((planTier === 'FREE' || !Number.isFinite(resetMs)) &&
+              !hadCachedGemini5h &&
+              Boolean(healedCached?.gemini7d) &&
+              !healedCached?.gemini5hCappedBy7d);
 
           if (isWeeklyHorizon) {
             // Effective bucket is the 7-day weekly limit (tighter than 5h, or weekly-only tier).
@@ -4091,16 +5076,23 @@ export class QuotaService {
             }
           } else if (pct === 100 && !resetIso && !hadCachedGemini5h) {
             // Resetless 100% response on a profile with no observed 5h bucket: avoid fabricating
-            // a fake 5h bar on single-window plans while still recording full capacity on 7d.
+            // a fake 5h bar on single-window plans while always recording full capacity on 7d
+            // (overwriting any stale cached 0% from before an admin/early reset).
             gemini5hCappedBy7d = undefined;
-            if (!gemini7d) {
-              gemini7d = '100%';
-            }
+            gemini7d = '100%';
+            gemini7dReset = undefined;
           } else {
             // Effective bucket is the 5-hour fast window.
             gemini5h = `${pct}%`;
             gemini5hReset = pct < 100 ? resetIso : undefined;
             gemini5hCappedBy7d = undefined;
+            // Live fetchAvailableModels reports min(5h, 7d), so any stale resetless cached
+            // gemini7d strictly lower than live pct is outdated and must be cleared so it cannot
+            // permanently pin effective Gemini quota at a lower stale number.
+            const prevResetless7dPct = !gemini7dReset ? percentFromText(gemini7d) : null;
+            if (prevResetless7dPct !== null && pct > prevResetless7dPct) {
+              gemini7d = undefined;
+            }
           }
         }
       }
@@ -4367,9 +5359,13 @@ export class QuotaService {
       });
       vault.updateProfileCachedQuota(profile.id, metric);
       this.lastInactiveRefreshTime.set(profile.id, Date.now());
+      this.lastInactiveErrorAt.delete(profile.id);
       return metric;
     })().finally(() => {
       this.inactiveRefreshInFlight.delete(profile.id);
+      if ((this.lastInactiveRefreshTime.get(profile.id) || 0) === prevRecordedRefresh) {
+        this.lastInactiveErrorAt.set(profile.id, Date.now());
+      }
     });
 
     this.inactiveRefreshInFlight.set(profile.id, task);
@@ -4960,7 +5956,9 @@ export class QuotaService {
     liveEmail: string | null,
     liveQuota: QuotaSummary | null,
     claimedProfileIds?: ReadonlySet<string> | readonly string[],
-    failoverRail?: FailoverRailConfig
+    failoverRail?: FailoverRailConfig,
+    failoverThresholdPct: number = FAILOVER_DEFAULT_THRESHOLD_PCT,
+    activeModelPoolOverride?: AntigravityModelPool | null
   ): vscode.MarkdownString {
     const md = new vscode.MarkdownString();
     md.supportThemeIcons = true;
@@ -5012,15 +6010,20 @@ export class QuotaService {
     );
     const effectiveLiveQuota = quotaMatchesActive ? liveQuota : null;
     const planBadge = (
-      activeProfile?.planOverride ||
-      (effectiveLiveQuota
-        ? effectiveLiveQuota.planTier
-        : activeProfile?.cachedQuota?.plan || 'FREE')
+      pickKnownPlan(
+        activeProfile?.planOverride,
+        effectiveLiveQuota?.planTier,
+        activeProfile?.cachedQuota?.plan
+      ) || 'UNKNOWN'
     ).toUpperCase();
 
     const themeKind = (vscode.window as any)?.activeColorTheme?.kind;
     const isLight = themeKind === 1 || themeKind === 4;
     const pal = getHoverPalette(isLight);
+    const heroPlanPill =
+      planBadge !== 'UNKNOWN' && planBadge !== '--'
+        ? ` &nbsp;${renderHoverPill(formatPlanBadgeLabel(planBadge), 'plan', isLight)}`
+        : '';
 
     const activeAuthStatus = resolveEffectiveAuthStatus(
       activeProfile?.authStatus,
@@ -5054,7 +6057,7 @@ export class QuotaService {
     // 1. Hero Instrument Card
     if (isUnsavedActive) {
       md.appendMarkdown(
-        `### ${headerIcon} Charlier &nbsp;·&nbsp; **${safeDisplayName}** &nbsp;${renderHoverPill(formatPlanBadgeLabel(planBadge), 'plan', isLight)} &nbsp;${activeNeedsReauth ? reauthPills : activeNeedsVerify ? `${verifyPill} &nbsp;${renderHoverPill('UNSAVED', 'warn', isLight)}` : renderHoverPill('ACTIVE · UNSAVED', 'warn', isLight)}\n\n`
+        `### ${headerIcon} Charlier &nbsp;·&nbsp; **${safeDisplayName}**${heroPlanPill} &nbsp;${activeNeedsReauth ? reauthPills : activeNeedsVerify ? `${verifyPill} &nbsp;${renderHoverPill('UNSAVED', 'warn', isLight)}` : renderHoverPill('ACTIVE · UNSAVED', 'warn', isLight)}\n\n`
       );
       if (activeNeedsReauth) {
         md.appendMarkdown(
@@ -5073,7 +6076,7 @@ export class QuotaService {
       }
     } else if (activeProfile || liveEmail) {
       md.appendMarkdown(
-        `### ${headerIcon} Charlier &nbsp;·&nbsp; **${safeDisplayName}** &nbsp;${renderHoverPill(formatPlanBadgeLabel(planBadge), 'plan', isLight)} &nbsp;${activeNeedsReauth ? reauthPills : activeNeedsVerify ? verifyPill : renderHoverPill('ACTIVE', 'active', isLight)}${activeCliPill}\n\n`
+        `### ${headerIcon} Charlier &nbsp;·&nbsp; **${safeDisplayName}**${heroPlanPill} &nbsp;${activeNeedsReauth ? reauthPills : activeNeedsVerify ? verifyPill : renderHoverPill('ACTIVE', 'active', isLight)}${activeCliPill}\n\n`
       );
       if (activeNeedsReauth) {
         md.appendMarkdown(
@@ -5525,7 +6528,11 @@ export class QuotaService {
           this.padTableCell(
             `**${safeDisplayName}** &nbsp;${activeNeedsReauth ? reauthPills : activeNeedsVerify ? `${verifyPill} &nbsp;${renderHoverPill('UNSAVED', 'warn', isLight)}` : renderHoverPill('UNSAVED', 'warn', isLight)} · [Save](command:charlier.saveProfile "${safeSaveTitle}")`
           ),
-          this.padTableCell(renderHoverPill(formatPlanBadgeLabel(uPlan), 'plan', isLight)),
+          this.padTableCell(
+            uPlan === 'UNKNOWN' || uPlan === '--'
+              ? `<span style="color:${pal.muted};">--</span>`
+              : renderHoverPill(formatPlanBadgeLabel(uPlan), 'plan', isLight)
+          ),
           ...uGeminiCells
         ];
         if (showClaudeColumn) {
@@ -5581,12 +6588,19 @@ export class QuotaService {
               activeProfileId: activeProfile?.id || activeProfileId
             })
           : [];
-      const activePlanForRail =
-        activeProfile?.planOverride ||
-        effectiveLiveQuota?.planTier ||
-        liveMetrics?.plan ||
-        activeProfile?.cachedQuota?.plan ||
-        null;
+      const activePlanForRail = pickKnownPlan(
+        activeProfile?.planOverride,
+        effectiveLiveQuota?.planTier,
+        liveMetrics?.plan,
+        activeProfile?.cachedQuota?.plan
+      );
+
+      const activePoolForHover: AntigravityModelPool | null =
+        activeModelPoolOverride !== undefined
+          ? activeModelPoolOverride
+          : activePlanForRail?.toUpperCase() === 'FREE'
+            ? 'gemini'
+            : effectiveLiveQuota?.activeModelPool ?? effectiveLiveQuota?.defaultModelPool ?? null;
 
       for (const { p, isActive, pNeedsReauth, pNeedsVerify, rawMetrics, sPlan } of resolvedRowMetrics) {
         const isClaimed = claimedSet.has(p.id);
@@ -5602,9 +6616,18 @@ export class QuotaService {
                 claimedProfileIds: claimedSet
               })
             : null;
-        const railPill =
+        const railReadiness =
           railIdx >= 0 && railElig?.eligible
-            ? ` &nbsp;${renderHoverPill(`#${railIdx + 1}`, 'active', isLight)}`
+            ? assessStandbyFailoverReadiness({
+                provider: 'antigravity',
+                candidate: p,
+                thresholdPct: failoverThresholdPct,
+                activeModelPool: activePoolForHover
+              })
+            : null;
+        const railPill =
+          railIdx >= 0 && railElig?.eligible && railReadiness
+            ? ` &nbsp;${renderFailoverHoverPill(railIdx + 1, railReadiness, isLight)}`
             : '';
 
         const marker = isActive
@@ -5652,7 +6675,10 @@ export class QuotaService {
                 ? `*${nbspText(this.formatTimeAgo(rawMetrics.updatedAt))}*`
                 : '*--*';
 
-        const planText = renderHoverPill(formatPlanBadgeLabel(sPlan), 'plan', isLight);
+        const planText =
+          sPlan === 'UNKNOWN' || sPlan === '--'
+            ? `<span style="color:${pal.muted};">--</span>`
+            : renderHoverPill(formatPlanBadgeLabel(sPlan), 'plan', isLight);
         const rowMuted = pNeedsReauth || pNeedsVerify;
         const geminiCells = renderAntigravityMatrixWindowCells({
           metric: rawMetrics,

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type {
   ActiveProviderId,
+  AntigravityModelPool,
   AuthHealthStatus,
   CachedQuotaMetric,
   LiveSessionInfo,
@@ -516,6 +517,9 @@ export function healExpiredAntigravityMetricCore(
     healed.claude5h = '100%';
     healed.claude5hReset = undefined;
   } else if (isBeyond5hHorizon(healed.claude5hReset)) {
+    if (!healed.claude7dReset) {
+      healed.claude7dReset = healed.claude5hReset;
+    }
     healed.claude5hReset = undefined;
   }
   if (isExpired(healed.claude7dReset)) {
@@ -1930,9 +1934,13 @@ export function resolveBestStandbyProfile(options: {
       continue;
     }
 
-    const plan = (p.planOverride || p.cachedQuota?.plan || '').toUpperCase();
+    const plan = (p.planOverride || p.cachedQuota?.plan || '').trim().toUpperCase();
     const tierRank = getPlanTierRank(plan || undefined, options.provider);
-    const isFreeTier = tierRank <= 10;
+    const isUnknownTier = !plan || plan === 'UNKNOWN' || plan === '--';
+    const isFreeTier = plan === 'FREE';
+    if (activeIsPaid && isUnknownTier) {
+      continue;
+    }
 
     let scorePct: number | null = null;
     let tieWeeklyPct = 0;
@@ -1940,6 +1948,7 @@ export function resolveBestStandbyProfile(options: {
     let tieFastPct = 0;
     let tieOtherPct = 0;
     let isHealthyPaid = false;
+    let forceCriticalPaidBand = false;
 
     if (options.provider === 'codex') {
       if (p.authMode === 'apikey' || plan === 'API_KEY') continue;
@@ -2003,20 +2012,24 @@ export function resolveBestStandbyProfile(options: {
         const cOk = pools.cPct !== null ? pools.cPct >= 25 : true;
         isHealthyPaid = !isFreeTier && gOk && cOk;
         // If one primary pool is critically low (<15%) during RE-AUTH rescue (e.g. G 100%, C 0%),
-        // force critical bandRank so any >=15%-all-round Paid standby beats it.
+        // demote it into critical bandRank (2) so any >=15%-all-round Paid standby beats it,
+        // without fabricating a fake 1% headroom figure when the depleted pool is genuinely 0%.
         if (pools.minPct !== null && pools.minPct < 15 && scorePct >= 15) {
           tieOtherPct = scorePct;
-          scorePct = Math.max(1, pools.minPct);
+          if (pools.minPct > 0) {
+            scorePct = pools.minPct;
+          } else {
+            forceCriticalPaidBand = true;
+          }
         }
       }
     }
 
     if (scorePct === null || scorePct <= 0) continue;
 
-    const capacityWeight = getPlanCapacityWeight(
-      options.provider,
-      plan || (isFreeTier ? 'FREE' : 'PRO')
-    );
+    const capacityWeight = isUnknownTier
+      ? 0.25
+      : getPlanCapacityWeight(options.provider, plan || (isFreeTier ? 'FREE' : 'PRO'));
     const capacityScore = Math.round(capacityWeight * scorePct * 100) / 100;
 
     // Paid active sessions unlock labeled Free emergency fallback at <=5% blowout cliffs
@@ -2057,19 +2070,20 @@ export function resolveBestStandbyProfile(options: {
       continue;
     }
 
-    const band: 'healthy-paid' | 'thin-paid' | 'free' = isFreeTier
+    const treatAsLowTier = isFreeTier || isUnknownTier;
+    const band: 'healthy-paid' | 'thin-paid' | 'free' = treatAsLowTier
       ? 'free'
-      : isHealthyPaid
+      : isHealthyPaid && !forceCriticalPaidBand
         ? 'healthy-paid'
         : 'thin-paid';
-    // Usable Paid (>= 15%) > critical Paid (1-14%) > Free.
+    // Usable Paid (>= 15%) > critical Paid (1-14% or one pool at 0%) > Free / Unknown.
     // Inside usable Paid, capacity-weighted score (`tierWeight * effectiveMinPct`) balances
     // real pool size against remaining %, e.g. Ultra 30% (120) > Pro 100% (100) > Ultra 20% (80).
-    const bandRank = isFreeTier ? 1 : scorePct >= 15 ? 3 : 2;
+    const bandRank = treatAsLowTier ? 1 : !forceCriticalPaidBand && scorePct >= 15 ? 3 : 2;
 
     primaryCandidates.push({
       profile: p,
-      planTier: plan || (isFreeTier ? 'FREE' : 'PRO'),
+      planTier: isUnknownTier ? 'UNKNOWN' : plan || (isFreeTier ? 'FREE' : 'PRO'),
       scorePct,
       capacityScore,
       tieWeeklyPct,
@@ -2521,24 +2535,60 @@ export function clampFailoverThreshold(raw: unknown): number {
   return Math.max(FAILOVER_MIN_THRESHOLD_PCT, Math.min(FAILOVER_MAX_THRESHOLD_PCT, rounded));
 }
 
+export type FailoverIneligibleKind =
+  | 'active'
+  | 'tier'
+  | 'apikey'
+  | 'auth'
+  | 'cli'
+  | 'unknown-plan';
+
+export type FailoverQuotaState =
+  | 'ready'
+  | 'partial-gemini'
+  | 'partial-claude'
+  | 'waiting'
+  | 'unknown';
+
 export interface FailoverEligibilityResult {
   eligible: boolean;
   reason?: string;
+  ineligibleKind?: FailoverIneligibleKind;
+  showDisabledButton?: boolean;
   sharedCliWarning?: boolean;
   cliPaused?: boolean;
+}
+
+export interface StandbyFailoverReadiness {
+  state: FailoverQuotaState;
+  hasHeadroomNow: boolean;
+  resetEta?: string;
+  chipLabel?: string;
+  hoverTag: FailoverQuotaState;
+  detail: string;
 }
 
 /**
  * Evaluates whether a standby profile can join or execute on the Autopilot Relay Rail
  * for the current active session:
- * - Busted (`RE-AUTH`, `VERIFY NEEDED`) candidates are always excluded.
- * - Antigravity: `Paid <-> Paid` and `Free -> Free/Paid` are eligible; `Paid -> Free` is blocked.
- *   `CLI CLAIMED` Antigravity profiles stay eligible (multi-use Google refresh tokens) with a
- *   shared-quota cue so pre-flight checks verify live headroom before cutting.
- * - Codex: Matching capability bands only (`Paid ChatGPT <-> Paid ChatGPT` and `Free <-> Free`).
- *   `API Key` sessions/candidates are excluded (no `5h`/`7d` quota pools). `CLI CLAIMED` Codex
- *   profiles are paused/skipped to protect OpenAI single-use Refresh Token Rotation (`RE-AUTH`).
+ * - Confirmed tier mismatches (`Paid -> Free` on Antigravity; `Paid <-> Free` on Codex) and
+ *   `API Key` sessions/candidates are always excluded (`showDisabledButton` unset -> hidden).
+ * - Temporarily blocked matching-tier standbys (`RE-AUTH`, `VERIFY NEEDED`, Codex `CLI CLAIMED`,
+ *   or unconfirmed `UNKNOWN` plan) return `showDisabledButton: true` so Cockpit renders a
+ *   greyed-out `+ Relay` button with an explanatory tooltip instead of hiding it.
+ * - Antigravity `CLI CLAIMED` standbys stay eligible (multi-use Google refresh tokens) with
+ *   `sharedCliWarning: true` so pre-flight checks verify live headroom before cutting.
  */
+export function pickKnownPlan(...vals: Array<string | null | undefined>): string | null {
+  for (const v of vals) {
+    const norm = String(v || '').trim().toUpperCase();
+    if (norm && norm !== 'UNKNOWN' && norm !== '--') {
+      return v!;
+    }
+  }
+  return null;
+}
+
 export function isProfileEligibleForFailoverRail(options: {
   provider: ActiveProviderId;
   activeProfile: ProfileMetadata | null;
@@ -2549,7 +2599,11 @@ export function isProfileEligibleForFailoverRail(options: {
 }): FailoverEligibilityResult {
   const { provider, activeProfile, candidate } = options;
   if (activeProfile && candidate.id === activeProfile.id) {
-    return { eligible: false, reason: 'Already active in the IDE.' };
+    return {
+      eligible: false,
+      ineligibleKind: 'active',
+      reason: 'Already active in the IDE.'
+    };
   }
 
   const claimedSet =
@@ -2559,27 +2613,46 @@ export function isProfileEligibleForFailoverRail(options: {
   const isClaimed = claimedSet.has(candidate.id);
 
   if (provider === 'antigravity') {
+    const activePlan = pickKnownPlan(
+      options.activePlan,
+      activeProfile?.planOverride,
+      activeProfile?.cachedQuota?.plan
+    );
+    const candidatePlan = pickKnownPlan(candidate.planOverride, candidate.cachedQuota?.plan);
+    const activeBand = classifyAntigravityTierCapability(activePlan);
+    const candidateBand = classifyAntigravityTierCapability(candidatePlan);
+    if (activeBand === 'paid' && candidateBand === 'free') {
+      return {
+        eligible: false,
+        ineligibleKind: 'tier',
+        reason: 'Free accounts cannot back up Paid Antigravity sessions.'
+      };
+    }
     if (isAntigravityAuthGateStatus(candidate.authStatus)) {
       return {
         eligible: false,
+        ineligibleKind: 'auth',
+        showDisabledButton: true,
         reason:
           candidate.authStatus === 'unverified'
             ? 'Verify this account before using it on the Relay Rail.'
             : 'Re-authenticate this account before using it on the Relay Rail.'
       };
     }
-    const activePlan =
-      options.activePlan ||
-      activeProfile?.planOverride ||
-      activeProfile?.cachedQuota?.plan ||
-      null;
-    const candidatePlan = candidate.planOverride || candidate.cachedQuota?.plan || null;
-    const activeBand = classifyAntigravityTierCapability(activePlan);
-    const candidateBand = classifyAntigravityTierCapability(candidatePlan);
-    if (activeBand === 'paid' && candidateBand === 'free') {
+    if (candidateBand === 'unknown' && activeBand !== 'free') {
       return {
         eligible: false,
-        reason: 'Free accounts cannot back up Paid Antigravity sessions.'
+        ineligibleKind: 'unknown-plan',
+        showDisabledButton: true,
+        reason: 'Refresh limits to confirm this account plan tier before using it on the Relay Rail.'
+      };
+    }
+    if (activeBand === 'unknown' && candidateBand === 'free') {
+      return {
+        eligible: false,
+        ineligibleKind: 'unknown-plan',
+        showDisabledButton: true,
+        reason: 'Refresh limits to confirm the active plan tier before using a Free backup.'
       };
     }
     return {
@@ -2588,26 +2661,20 @@ export function isProfileEligibleForFailoverRail(options: {
     };
   }
 
-  if (isCodexAuthGateStatus(candidate.authStatus)) {
-    return {
-      eligible: false,
-      reason: 'Re-authenticate this account before using it on the Relay Rail.'
-    };
-  }
-
-  const activePlanRaw =
-    options.activePlan ||
-    activeProfile?.planOverride ||
-    activeProfile?.cachedQuota?.plan ||
-    null;
-  const candidatePlanRaw = candidate.planOverride || candidate.cachedQuota?.plan || null;
+  const activePlanRaw = pickKnownPlan(
+    options.activePlan,
+    activeProfile?.planOverride,
+    activeProfile?.cachedQuota?.plan
+  );
+  const candidatePlanRaw = pickKnownPlan(candidate.planOverride, candidate.cachedQuota?.plan);
   const activeAuthMode = options.activeAuthMode || activeProfile?.authMode || null;
   const activeIsApiKey =
     activeAuthMode === 'apikey' || String(activePlanRaw || '').trim().toUpperCase() === 'API_KEY';
   if (activeIsApiKey) {
     return {
       eligible: false,
-      reason: 'API Key sessions have no 5h/7d quota pools for Autopilot.'
+      ineligibleKind: 'apikey',
+      reason: 'API Key sessions have no quota pools for Autopilot.'
     };
   }
   const candIsApiKey =
@@ -2616,6 +2683,7 @@ export function isProfileEligibleForFailoverRail(options: {
   if (candIsApiKey) {
     return {
       eligible: false,
+      ineligibleKind: 'apikey',
       reason: 'API Key profiles cannot join the Codex Relay Rail.'
     };
   }
@@ -2625,6 +2693,7 @@ export function isProfileEligibleForFailoverRail(options: {
   if (activeBand !== 'unknown' && candidateBand !== 'unknown' && activeBand !== candidateBand) {
     return {
       eligible: false,
+      ineligibleKind: 'tier',
       reason:
         activeBand === 'paid'
           ? 'Free accounts cannot back up Paid Codex sessions.'
@@ -2632,15 +2701,578 @@ export function isProfileEligibleForFailoverRail(options: {
     };
   }
 
+  if (isCodexAuthGateStatus(candidate.authStatus)) {
+    return {
+      eligible: false,
+      ineligibleKind: 'auth',
+      showDisabledButton: true,
+      reason: 'Re-authenticate this account before using it on the Relay Rail.'
+    };
+  }
+
+  if (candidateBand === 'unknown') {
+    return {
+      eligible: false,
+      ineligibleKind: 'unknown-plan',
+      showDisabledButton: true,
+      reason: 'Refresh limits to confirm this account plan tier before using it on the Relay Rail.'
+    };
+  }
+
+  if (activeBand === 'unknown') {
+    return {
+      eligible: false,
+      ineligibleKind: 'unknown-plan',
+      showDisabledButton: true,
+      reason: 'Refresh limits to confirm the active Codex plan tier before using the Relay Rail.'
+    };
+  }
+
   if (isClaimed) {
     return {
       eligible: false,
+      ineligibleKind: 'cli',
+      showDisabledButton: true,
       cliPaused: true,
       reason: 'Paused while Codex CLI terminal is active (protects single-use Refresh Token Rotation).'
     };
   }
 
   return { eligible: true };
+}
+
+export function formatFailoverResetEta(
+  resetIsoOrMs: string | number | undefined,
+  now = Date.now()
+): string | undefined {
+  if (resetIsoOrMs === undefined || resetIsoOrMs === null) return undefined;
+  let targetMs = NaN;
+  if (typeof resetIsoOrMs === 'number') {
+    targetMs = resetIsoOrMs;
+  } else if (typeof resetIsoOrMs === 'string') {
+    const trimmed = resetIsoOrMs.trim();
+    if (!trimmed) return undefined;
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      targetMs = parsed;
+    } else if (/^(?:<\s*1m|\d+\s*[dhm](?:\s+\d+\s*[hm])?)$/i.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  if (!Number.isFinite(targetMs)) return undefined;
+  const diffSec = Math.round((targetMs - now) / 1000);
+  if (diffSec <= 0) return undefined;
+  const totalMins = Math.ceil(diffSec / 60);
+  if (totalMins < 1) return '<1m';
+  if (totalMins < 60) return `${totalMins}m`;
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/**
+ * Maps an Antigravity model ID (e.g. `MODEL_PLACEHOLDER_M535` from `JetboxSubscribeToState`
+ * `appState.lastSelectedAgentModel` or `GetUserStatus` `defaultOverrideModelConfig`) onto its
+ * quota pool family (`'gemini'` vs `'claude'`) using `GetUserStatus`'s `clientModelConfigs`.
+ */
+export function resolveAntigravityModelPool(
+  modelId: string | null | undefined,
+  clientModelConfigs?: ReadonlyArray<{
+    label?: string;
+    modelOrAlias?: { model?: string; alias?: string };
+  }> | null,
+  options?: {
+    hasStandaloneCarbonPool?: boolean;
+  }
+): AntigravityModelPool | null {
+  const target = String(modelId || '').trim();
+  if (!target) return null;
+  const hasStandaloneCarbon = Boolean(options?.hasStandaloneCarbonPool);
+  const classifyText = (raw: string): AntigravityModelPool | null => {
+    const lower = raw.toLowerCase();
+    if (hasStandaloneCarbon && lower.includes('carbon')) {
+      return null;
+    }
+    if (/(?:claude|opus|sonnet|haiku|anthropic|gpt)/i.test(lower)) {
+      return 'claude';
+    }
+    if (/(?:gemini|orchestrator|neon|carbon|helium|hydrogen|flash|argon)/i.test(lower)) {
+      return 'gemini';
+    }
+    return null;
+  };
+  if (Array.isArray(clientModelConfigs) && clientModelConfigs.length > 0) {
+    const matched = clientModelConfigs.find(
+      (cfg) =>
+        cfg?.modelOrAlias?.model === target ||
+        cfg?.modelOrAlias?.alias === target
+    );
+    if (matched?.label) {
+      const fromLabel = classifyText(matched.label);
+      if (fromLabel) return fromLabel;
+    }
+  }
+  return classifyText(target);
+}
+
+/**
+ * Window-agnostic standby readiness for Cockpit cards, Relay Rail chips, Hover pills,
+ * and Relay test pre-checks. Works identically across dual-window (`5h + 7d`) and
+ * single-window (`7d`-only, `24h`-only, `5h`-only) plans without ever assuming `5h` exists.
+ * On Antigravity Paid, when `activeModelPool` (`'gemini'` | `'claude'`) is known, a standby
+ * must have headroom above `thresholdPct` on THAT active pool (zero cross-family swaps).
+ */
+export function assessStandbyFailoverReadiness(options: {
+  provider: ActiveProviderId;
+  candidate: ProfileMetadata;
+  thresholdPct: number;
+  activeModelPool?: AntigravityModelPool | null;
+  now?: number;
+  metricOverride?: CachedQuotaMetric | null;
+  normalizeCodexMetric?: (
+    metric: CachedQuotaMetric | undefined,
+    authMode?: 'chatgpt' | 'apikey'
+  ) => CachedQuotaMetric | undefined;
+}): StandbyFailoverReadiness {
+  const floor = clampFailoverThreshold(options.thresholdPct);
+  const now = options.now ?? Date.now();
+  const { provider, candidate } = options;
+
+  if (provider === 'codex') {
+    const isBusted = isCodexAuthGateStatus(candidate.authStatus);
+    const rawMetric = options.metricOverride ?? candidate.cachedQuota;
+    let m: CachedQuotaMetric | undefined;
+    if (isBusted) {
+      m = codexMetricForDisplay(rawMetric, candidate.authMode);
+    } else if (options.normalizeCodexMetric) {
+      m = options.normalizeCodexMetric(rawMetric, candidate.authMode);
+    } else {
+      const base = codexMetricForDisplay(rawMetric, candidate.authMode);
+      if (base) {
+        const healed: CachedQuotaMetric = { ...base };
+        if (typeof healed.codex5hResetAtMs === 'number' && healed.codex5hResetAtMs > 0 && healed.codex5hResetAtMs <= now) {
+          healed.codex5h = '100%';
+          healed.codex5hReset = undefined;
+        }
+        if (typeof healed.codex7dResetAtMs === 'number' && healed.codex7dResetAtMs > 0 && healed.codex7dResetAtMs <= now) {
+          healed.codex7d = '100%';
+          healed.codex7dReset = undefined;
+        }
+        m = healed;
+      }
+    }
+    if (!m || m.plan === 'API_KEY') {
+      return {
+        state: 'unknown',
+        hasHeadroomNow: false,
+        chipLabel: 'CHECK',
+        hoverTag: 'unknown',
+        detail: 'Refresh limits to verify quota before adding to Relay Rail.'
+      };
+    }
+    const layout = resolveCodexWindowLayout(m, candidate.planOverride || m.plan);
+    if (layout.effectivePct === null) {
+      return {
+        state: 'unknown',
+        hasHeadroomNow: false,
+        chipLabel: 'CHECK',
+        hoverTag: 'unknown',
+        detail: 'Refresh limits to verify quota before adding to Relay Rail.'
+      };
+    }
+    if (layout.effectivePct <= floor) {
+      // Recovery requires every depleted active window to reset -> pick the LATEST reset among depleted windows,
+      // comparing both numeric epoch timestamps and relative countdown strings symmetrically.
+      const parseRelativeEtaMs = (val: string): number => {
+        const trimmed = val.trim().toLowerCase();
+        if (trimmed === '<1m' || trimmed === '< 1m') return 30_000;
+        let totalMs = 0;
+        for (const match of trimmed.matchAll(/(\d+)\s*([dhm])/g)) {
+          const n = Number(match[1]);
+          const unit = match[2];
+          if (unit === 'd') totalMs += n * 86_400_000;
+          else if (unit === 'h') totalMs += n * 3_600_000;
+          else if (unit === 'm') totalMs += n * 60_000;
+        }
+        return totalMs;
+      };
+      const blockingResets: Array<{ targetMs: number; raw: number | string }> = [];
+      if (layout.has5h && layout.pct5h !== null && layout.pct5h <= floor) {
+        if (typeof m.codex5hResetAtMs === 'number' && m.codex5hResetAtMs > now) {
+          blockingResets.push({ targetMs: m.codex5hResetAtMs, raw: m.codex5hResetAtMs });
+        } else if (layout.reset5h) {
+          const parsed = Date.parse(layout.reset5h);
+          const relMs = Number.isFinite(parsed) ? parsed : now + parseRelativeEtaMs(layout.reset5h);
+          blockingResets.push({ targetMs: relMs, raw: layout.reset5h });
+        }
+      }
+      if (layout.has7d && layout.pct7d !== null && layout.pct7d <= floor) {
+        const promotedResetAtMs =
+          typeof m.codex7dResetAtMs === 'number' && m.codex7dResetAtMs > now
+            ? m.codex7dResetAtMs
+            : !layout.has5h &&
+                typeof m.codex5hWindowMins === 'number' &&
+                m.codex5hWindowMins >= 1440 &&
+                typeof m.codex5hResetAtMs === 'number' &&
+                m.codex5hResetAtMs > now
+              ? m.codex5hResetAtMs
+              : undefined;
+        if (promotedResetAtMs !== undefined) {
+          blockingResets.push({ targetMs: promotedResetAtMs, raw: promotedResetAtMs });
+        } else if (layout.reset7d) {
+          const parsed = Date.parse(layout.reset7d);
+          const relMs = Number.isFinite(parsed) ? parsed : now + parseRelativeEtaMs(layout.reset7d);
+          blockingResets.push({ targetMs: relMs, raw: layout.reset7d });
+        }
+      }
+      blockingResets.sort((a, b) => b.targetMs - a.targetMs);
+      const controllingReset = blockingResets[0]?.raw;
+      const resetEta = formatFailoverResetEta(controllingReset, now);
+      return {
+        state: 'waiting',
+        hasHeadroomNow: false,
+        ...(resetEta ? { resetEta } : {}),
+        chipLabel: resetEta ? `WAIT · ${resetEta}` : 'WAIT',
+        hoverTag: 'waiting',
+        detail: `Currently ${layout.effectivePct}%${resetEta ? ` (resets in ${resetEta})` : ''} - available for Relay once quota recovers.`
+      };
+    }
+    return {
+      state: 'ready',
+      hasHeadroomNow: true,
+      hoverTag: 'ready',
+      detail: `Ready (${layout.effectivePct}% headroom).`
+    };
+  }
+
+  // Antigravity
+  const isBusted = isAntigravityAuthGateStatus(candidate.authStatus);
+  const rawMetric = options.metricOverride ?? candidate.cachedQuota;
+  if (!rawMetric) {
+    return {
+      state: 'unknown',
+      hasHeadroomNow: false,
+      chipLabel: 'CHECK',
+      hoverTag: 'unknown',
+      detail: 'Refresh limits to verify quota before adding to Relay Rail.'
+    };
+  }
+  const planHint = candidate.planOverride || rawMetric.plan || null;
+  const planUpper = String(planHint || '').trim().toUpperCase();
+  const isFree = planUpper === 'FREE';
+  const m = isBusted ? rawMetric : healExpiredAntigravityMetricCore(rawMetric, planHint);
+  const gWin = resolveAntigravityPoolWindows(m, 'gemini');
+  const cWin = isFree ? null : resolveAntigravityPoolWindows(m, 'claude');
+  const gPct = gWin.effectivePct;
+  const cPct = isFree ? null : (cWin?.effectivePct ?? null);
+  const activePool = !isFree ? (options.activeModelPool ?? null) : null;
+
+  if (gPct === null && cPct === null) {
+    return {
+      state: 'unknown',
+      hasHeadroomNow: false,
+      chipLabel: 'CHECK',
+      hoverTag: 'unknown',
+      detail: 'Refresh limits to verify quota before adding to Relay Rail.'
+    };
+  }
+
+  const blockingResetMsForPool = (win: AntigravityPoolWindows | null): number | undefined => {
+    if (!win) return undefined;
+    const msList: number[] = [];
+    const pushIso = (iso?: string): void => {
+      if (!iso) return;
+      const ms = Date.parse(iso);
+      if (Number.isFinite(ms) && ms > now) msList.push(ms);
+    };
+    if (win.has5h && !win.is5hCappedBy7d && win.pct5h !== null && win.pct5h <= floor) {
+      pushIso(win.reset5h);
+    }
+    if (win.has7d && win.pct7d !== null && win.pct7d <= floor) {
+      pushIso(win.reset7d);
+    }
+    if (msList.length === 0 && win.effectivePct !== null && win.effectivePct <= floor) {
+      pushIso(win.effectiveReset);
+    }
+    return msList.length > 0 ? Math.max(...msList) : undefined;
+  };
+
+  const gOk = gPct !== null && gPct > floor;
+  const cOk = cPct !== null && cPct > floor;
+
+  // Paid standby missing telemetry for the specifically active model family -> require refresh
+  if (activePool === 'claude' && cPct === null) {
+    return {
+      state: 'unknown',
+      hasHeadroomNow: false,
+      chipLabel: 'CHECK',
+      hoverTag: 'unknown',
+      detail: 'Refresh limits to verify Claude quota before adding to Relay Rail.'
+    };
+  }
+  if (activePool === 'gemini' && gPct === null) {
+    return {
+      state: 'unknown',
+      hasHeadroomNow: false,
+      chipLabel: 'CHECK',
+      hoverTag: 'unknown',
+      detail: 'Refresh limits to verify Gemini quota before adding to Relay Rail.'
+    };
+  }
+
+  // Single-pool profile (Free, or Paid where only the needed/available pool has telemetry)
+  if (isFree || cPct === null || gPct === null) {
+    const activeWin = gPct !== null ? gWin : cWin;
+    const activePct = gPct !== null ? gPct : cPct!;
+    if (activePct <= floor) {
+      const resetMs = blockingResetMsForPool(activeWin);
+      const resetEta = formatFailoverResetEta(resetMs, now);
+      return {
+        state: 'waiting',
+        hasHeadroomNow: false,
+        ...(resetEta ? { resetEta } : {}),
+        chipLabel: resetEta ? `WAIT · ${resetEta}` : 'WAIT',
+        hoverTag: 'waiting',
+        detail: `Currently ${activePct}%${resetEta ? ` (resets in ${resetEta})` : ''} - available for Relay once quota recovers.`
+      };
+    }
+    return {
+      state: 'ready',
+      hasHeadroomNow: true,
+      hoverTag: 'ready',
+      detail: `Ready (${activePct}% headroom).`
+    };
+  }
+
+  // Paid dual-pool profile (both Gemini and Claude telemetry present)
+  if (gOk && cOk) {
+    return {
+      state: 'ready',
+      hasHeadroomNow: true,
+      hoverTag: 'ready',
+      detail: `Ready (Gemini ${gPct}%, Claude ${cPct}%).`
+    };
+  }
+
+  const gResetMs = blockingResetMsForPool(gWin);
+  const cResetMs = blockingResetMsForPool(cWin);
+  const gEta = formatFailoverResetEta(gResetMs, now);
+  const cEta = formatFailoverResetEta(cResetMs, now);
+
+  // Active-model-aware matching (zero cross-family Claude <-> Gemini swaps)
+  if (activePool === 'gemini') {
+    if (gOk && !cOk) {
+      return {
+        state: 'partial-gemini',
+        hasHeadroomNow: true,
+        ...(cEta ? { resetEta: cEta } : {}),
+        chipLabel: 'G ONLY',
+        hoverTag: 'partial-gemini',
+        detail: `Ready for Gemini (${gPct}%). Claude is ${cPct}%${cEta ? ` (resets in ${cEta})` : ''} if you switch models later.`
+      };
+    }
+    if (!gOk && cOk) {
+      return {
+        state: 'waiting',
+        hasHeadroomNow: false,
+        ...(gEta ? { resetEta: gEta } : {}),
+        chipLabel: gEta ? `WAIT · G ${gEta}` : 'WAIT · G',
+        hoverTag: 'waiting',
+        detail: `Gemini is ${gPct}%${gEta ? ` (resets in ${gEta})` : ''} - active model is Gemini. Claude (${cPct}%) cannot back up a Gemini run.`
+      };
+    }
+    return {
+      state: 'waiting',
+      hasHeadroomNow: false,
+      ...(gEta ? { resetEta: gEta } : {}),
+      chipLabel: gEta ? `WAIT · ${gEta}` : 'WAIT',
+      hoverTag: 'waiting',
+      detail: `Gemini is ${gPct}%${gEta ? ` (resets in ${gEta})` : ''}, Claude ${cPct}%${cEta ? ` (${cEta})` : ''} - available for Relay once Gemini resets.`
+    };
+  }
+
+  if (activePool === 'claude') {
+    if (cOk && !gOk) {
+      return {
+        state: 'partial-claude',
+        hasHeadroomNow: true,
+        ...(gEta ? { resetEta: gEta } : {}),
+        chipLabel: 'C ONLY',
+        hoverTag: 'partial-claude',
+        detail: `Ready for Claude (${cPct}%). Gemini is ${gPct}%${gEta ? ` (resets in ${gEta})` : ''} if you switch models later.`
+      };
+    }
+    if (!cOk && gOk) {
+      return {
+        state: 'waiting',
+        hasHeadroomNow: false,
+        ...(cEta ? { resetEta: cEta } : {}),
+        chipLabel: cEta ? `WAIT · C ${cEta}` : 'WAIT · C',
+        hoverTag: 'waiting',
+        detail: `Claude is ${cPct}%${cEta ? ` (resets in ${cEta})` : ''} - active model is Claude. Gemini (${gPct}%) cannot back up a Claude run.`
+      };
+    }
+    return {
+      state: 'waiting',
+      hasHeadroomNow: false,
+      ...(cEta ? { resetEta: cEta } : {}),
+      chipLabel: cEta ? `WAIT · ${cEta}` : 'WAIT',
+      hoverTag: 'waiting',
+      detail: `Claude is ${cPct}%${cEta ? ` (resets in ${cEta})` : ''}, Gemini ${gPct}%${gEta ? ` (${gEta})` : ''} - available for Relay once Claude resets.`
+    };
+  }
+
+  // Offline / legacy agy fallback (`activeModelPool == null`): pool-neutral partial cue
+  if (gOk && !cOk) {
+    return {
+      state: 'partial-gemini',
+      hasHeadroomNow: true,
+      ...(cEta ? { resetEta: cEta } : {}),
+      chipLabel: 'G ONLY',
+      hoverTag: 'partial-gemini',
+      detail: `Ready for Gemini (${gPct}%), waiting on Claude (${cPct}%${cEta ? `, resets in ${cEta}` : ''}).`
+    };
+  }
+  if (!gOk && cOk) {
+    return {
+      state: 'partial-claude',
+      hasHeadroomNow: true,
+      ...(gEta ? { resetEta: gEta } : {}),
+      chipLabel: 'C ONLY',
+      hoverTag: 'partial-claude',
+      detail: `Ready for Claude (${cPct}%), waiting on Gemini (${gPct}%${gEta ? `, resets in ${gEta}` : ''}).`
+    };
+  }
+
+  // Both Gemini and Claude are <= floor with unknown active model: earliest pool recovery.
+  const soonestMs =
+    gResetMs !== undefined && cResetMs !== undefined
+      ? Math.min(gResetMs, cResetMs)
+      : gResetMs ?? cResetMs;
+  const resetEta = formatFailoverResetEta(soonestMs, now);
+  const detailParts: string[] = [];
+  detailParts.push(`Gemini ${gPct}%${gEta ? ` (${gEta})` : ''}`);
+  detailParts.push(`Claude ${cPct}%${cEta ? ` (${cEta})` : ''}`);
+  return {
+    state: 'waiting',
+    hasHeadroomNow: false,
+    ...(resetEta ? { resetEta } : {}),
+    chipLabel: resetEta ? `WAIT · ${resetEta}` : 'WAIT',
+    hoverTag: 'waiting',
+    detail: `Currently ${detailParts.join(', ')} - available for Relay once quota recovers.`
+  };
+}
+
+/**
+ * Returns true when a cached quota snapshot had a DEPLETED (or unconfirmed locally healed)
+ * primary reset timestamp pass AFTER its last server fetch (`updatedAt < resetMs <= now`).
+ * Confirmed healthy windows (`rawPct > floor`) and unrelated pools are never flagged so an
+ * offline probe timeout never strands a confirmed healthy standby.
+ */
+export function hasUnconfirmedExpiredReset(
+  provider: ActiveProviderId,
+  rawMetric: CachedQuotaMetric | null | undefined,
+  now = Date.now(),
+  options?: {
+    thresholdPct?: number;
+    triggeredPoolKey?: string | null;
+    plan?: string | null;
+  }
+): boolean {
+  if (!rawMetric) return false;
+  const floor = clampFailoverThreshold(options?.thresholdPct ?? FAILOVER_DEFAULT_THRESHOLD_PCT);
+  const updatedAt = typeof rawMetric.updatedAt === 'number' ? rawMetric.updatedAt : 0;
+  const isFreshSnapshot = updatedAt > 0 && now - updatedAt <= 90_000;
+  const crossedSinceFetch = (ms: number | undefined): boolean =>
+    typeof ms === 'number' && Number.isFinite(ms) && ms > 0 && ms <= now && updatedAt < ms;
+
+  if (provider === 'codex') {
+    const preHeal = (rawMetric as any).__codexPreHeal as
+      | { pct5h: number | null; pct7d: number | null }
+      | undefined;
+    const rawPct7d = preHeal ? preHeal.pct7d : percentFromText(rawMetric.codex7d);
+    if (
+      isFreshSnapshot &&
+      rawPct7d !== null &&
+      rawPct7d !== undefined &&
+      rawPct7d <= floor &&
+      typeof rawMetric.codex7dResetAtMs === 'number' &&
+      rawMetric.codex7dResetAtMs > now
+    ) {
+      // Freshly confirmed 7d-capped account stays depleted even if a shorter 5h window rolled over.
+      return false;
+    }
+    const isWindowUnconfirmed = (
+      resetMs: number | undefined,
+      prePct: number | null | undefined,
+      currentText: string | undefined
+    ): boolean => {
+      if (!crossedSinceFetch(resetMs)) return false;
+      if (preHeal) {
+        return prePct === null || prePct === undefined || prePct <= floor;
+      }
+      const currPct = percentFromText(currentText);
+      // Without __codexPreHeal metadata (e.g. a synthetic or already-healed snapshot), treat
+      // missing, <= floor, or locally promoted 100% as unconfirmed while leaving confirmed 50-99% alone.
+      return currPct === null || currPct <= floor || currPct === 100;
+    };
+    return (
+      isWindowUnconfirmed(rawMetric.codex5hResetAtMs, preHeal?.pct5h, rawMetric.codex5h) ||
+      isWindowUnconfirmed(rawMetric.codex7dResetAtMs, preHeal?.pct7d, rawMetric.codex7d)
+    );
+  }
+
+  const parseIso = (iso?: string): number | undefined => {
+    if (!iso) return undefined;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : undefined;
+  };
+  const isAgyWindowUnconfirmed = (iso: string | undefined, rawText: string | undefined): boolean => {
+    if (!crossedSinceFetch(parseIso(iso))) return false;
+    const pct = percentFromText(rawText);
+    return pct === null || pct <= floor;
+  };
+
+  const planUpper = String(options?.plan || rawMetric.plan || '').trim().toUpperCase();
+  const poolKey = options?.triggeredPoolKey ?? null;
+  const checkGemini = poolKey !== 'claude';
+  const checkClaude = poolKey !== 'gemini' && planUpper !== 'FREE';
+
+  const g7dMs = parseIso(rawMetric.gemini7dReset);
+  const g7dPct = percentFromText(rawMetric.gemini7d);
+  const gemini7dFreshlyCapped =
+    isFreshSnapshot && g7dPct !== null && g7dPct <= floor && g7dMs !== undefined && g7dMs > now;
+
+  if (
+    checkGemini &&
+    !gemini7dFreshlyCapped &&
+    (isAgyWindowUnconfirmed(rawMetric.gemini5hReset, rawMetric.gemini5h) ||
+      isAgyWindowUnconfirmed(rawMetric.gemini7dReset, rawMetric.gemini7d) ||
+      isAgyWindowUnconfirmed(rawMetric.geminiReset, rawMetric.gemini))
+  ) {
+    return true;
+  }
+
+  const c7dMs = parseIso(rawMetric.claude7dReset);
+  const c7dPct = percentFromText(rawMetric.claude7d);
+  const claude7dFreshlyCapped =
+    isFreshSnapshot && c7dPct !== null && c7dPct <= floor && c7dMs !== undefined && c7dMs > now;
+
+  if (
+    checkClaude &&
+    !claude7dFreshlyCapped &&
+    (isAgyWindowUnconfirmed(rawMetric.claude5hReset, rawMetric.claude5h) ||
+      isAgyWindowUnconfirmed(rawMetric.claude7dReset, rawMetric.claude7d) ||
+      isAgyWindowUnconfirmed(rawMetric.claudeReset, rawMetric.claudeGpt))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function sanitizeFailoverRailQueue(options: {
@@ -2714,10 +3346,18 @@ export function resolveFailoverPoolSnapshot(options: {
     ).toUpperCase();
     const isFree = effectivePlan === 'FREE';
 
-    let gPct = liveMetrics ? percentFromText(liveMetrics.gemini) : null;
-    let cPct = !isFree && liveMetrics ? percentFromText(liveMetrics.claudeGpt) : null;
+    const healedLiveMetrics = liveMetrics
+      ? healExpiredAntigravityMetricCore(liveMetrics, effectivePlan) || liveMetrics
+      : null;
+
+    let gPct = healedLiveMetrics ? percentFromText(healedLiveMetrics.gemini) : null;
+    let cPct = !isFree && healedLiveMetrics ? percentFromText(healedLiveMetrics.claudeGpt) : null;
 
     if (validSummary && validSummary.groups.length > 0) {
+      const summaryIsFresher = Boolean(
+        validSummary.fetchedAt &&
+          validSummary.fetchedAt > (healedLiveMetrics?.updatedAt || 0)
+      );
       const minGroupPct = (pred: (lower: string) => boolean): number | null => {
         const vals = validSummary.groups
           .filter((g) => pred((g.displayName || '').toLowerCase()))
@@ -2727,13 +3367,15 @@ export function resolveFailoverPoolSnapshot(options: {
           .filter((n): n is number => n !== null);
         return vals.length > 0 ? Math.min(...vals) : null;
       };
-      if (gPct === null) {
-        gPct = minGroupPct(
+      if (gPct === null || summaryIsFresher) {
+        const liveG = minGroupPct(
           (l) => l.includes('gemini') && !l.includes('argon') && !l.includes('carbon')
         );
+        if (liveG !== null) gPct = liveG;
       }
-      if (!isFree && cPct === null) {
-        cPct = minGroupPct((l) => l.includes('claude') || l.includes('gpt'));
+      if (!isFree && (cPct === null || summaryIsFresher)) {
+        const liveC = minGroupPct((l) => l.includes('claude') || l.includes('gpt'));
+        if (liveC !== null) cPct = liveC;
       }
     }
 
@@ -2874,6 +3516,25 @@ export function isStandbyHealthyForFailover(options: {
   if (pools.gPct !== null && pools.gPct > floor) return 'healthy';
   if (pools.cPct !== null && pools.cPct > floor) return 'healthy';
   return 'depleted';
+}
+
+export function renderFailoverHoverPill(
+  rank: number,
+  readiness: StandbyFailoverReadiness,
+  isLight = false
+): string {
+  switch (readiness.hoverTag) {
+    case 'partial-gemini':
+      return renderHoverPill(`#${rank} · G`, 'warn', isLight);
+    case 'partial-claude':
+      return renderHoverPill(`#${rank} · C`, 'warn', isLight);
+    case 'waiting':
+      return renderHoverPill(`$(clock) #${rank} wait`, 'warn', isLight);
+    case 'unknown':
+      return renderHoverPill(`#${rank} check`, 'muted', isLight);
+    default:
+      return renderHoverPill(`#${rank}`, 'active', isLight);
+  }
 }
 
 export type _UnusedLiveTypeRef = LiveSessionInfo;

@@ -6981,3 +6981,693 @@ test('Instant focus-regain auth recovery (VERIFY NEEDED / Add Account) and guard
     vscode.window.setStatusBarMessage = origSetSb;
   }
 });
+
+test('v0.4.1 Autopilot Relay forces live probe on locally healed expired resets, suppresses Codex usage_limit no-successor toast spam, emits weekly poolKey, and fails fast in handleTestAutoFailover', async () => {
+  const origShowWarn = vscode.window.showWarningMessage;
+  const origShowQuickPick = vscode.window.showQuickPick;
+  const warnings = [];
+  let quickPickCalls = 0;
+  vscode.window.showWarningMessage = async (msg) => {
+    warnings.push(String(msg));
+    return undefined;
+  };
+  vscode.window.showQuickPick = async () => {
+    quickPickCalls++;
+    return undefined;
+  };
+
+  const now = Date.now();
+  let agyProbeCalls = 0;
+  let agyProbeReturnsZero = true;
+  let agyProfiles = [
+    {
+      id: 'a-act',
+      name: 'Active Pro',
+      email: 'act@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '4%', claudeGpt: '90%', argon: '--', updatedAt: now },
+      updatedAt: now
+    },
+    {
+      id: 'a-stale-reset',
+      name: 'Just Reset Pro',
+      email: 'rst@charlier.dev',
+      planOverride: 'PRO',
+      // Fresh (<90s) snapshot at 0% whose resetAt passed 10s ago (`updatedAt < resetAt <= now`)!
+      cachedQuota: {
+        plan: 'PRO',
+        gemini: '0%',
+        gemini5h: '0%',
+        gemini5hReset: new Date(now - 10_000).toISOString(),
+        gemini7d: '80%',
+        claudeGpt: '90%',
+        argon: '--',
+        updatedAt: now - 30_000
+      },
+      updatedAt: now - 30_000
+    }
+  ];
+  let cxProfiles = [
+    {
+      id: 'c-act',
+      name: 'Weekly Active',
+      email: 'wk@daspry.dev',
+      accountId: 'acc-wk',
+      authMode: 'chatgpt',
+      planOverride: 'GO',
+      cachedQuota: { plan: 'GO', codex5h: '--', codex7d: '0%', codex7dWindowMins: 10080, updatedAt: now },
+      updatedAt: now
+    },
+    {
+      id: 'c-dep',
+      name: 'Empty Standby',
+      email: 'emp@daspry.dev',
+      accountId: 'acc-emp',
+      authMode: 'chatgpt',
+      planOverride: 'GO',
+      cachedQuota: { plan: 'GO', codex5h: '--', codex7d: '0%', codex7dResetAtMs: now + 3600_000, codex7dWindowMins: 10080, updatedAt: now },
+      updatedAt: now
+    }
+  ];
+  let railState = {
+    antigravity: { enabled: true, queue: ['a-stale-reset'] },
+    codex: { enabled: true, queue: ['c-dep'] }
+  };
+
+  const vaultMock = {
+    listProfiles: () => agyProfiles,
+    getState: () => ({ activeProfileId: 'a-act', activeCodexProfileId: 'c-act', failoverRail: railState }),
+    getFailoverRail: (p) => railState[p] || { enabled: false, queue: [] },
+    setFailoverRail: (p, r) => { railState[p] = r; return r; },
+    getLiveSessionInfo: () => ({ email: 'act@charlier.dev', hasOAuthCreds: true }),
+    getLiveSessionInfoAsync: async () => ({ email: 'act@charlier.dev', hasOAuthCreds: true }),
+    invalidateLiveSessionCache: () => {}
+  };
+  const quotaMock = {
+    getCachedSummary: () => null,
+    getQuotaSummary: async () => null,
+    invalidate: () => {},
+    buildAccountsHoverTooltip: () => 'agy-hover',
+    refreshInactiveProfile: async (prof) => {
+      agyProbeCalls++;
+      if (agyProbeReturnsZero) {
+        // Server confirms it is STILL 0% despite local clock crossing resetAt!
+        const nextMetric = {
+          plan: 'PRO',
+          gemini: '0%',
+          gemini5h: '0%',
+          gemini5hReset: new Date(Date.now() + 600_000).toISOString(),
+          gemini7d: '80%',
+          claudeGpt: '90%',
+          argon: '--',
+          updatedAt: Date.now()
+        };
+        agyProfiles = agyProfiles.map((p) => (p.id === prof.id ? { ...p, cachedQuota: nextMetric } : p));
+        return nextMetric;
+      }
+      return null;
+    }
+  };
+  const codexVaultMock = {
+    listProfiles: () => cxProfiles,
+    getLiveSessionInfo: () => ({ email: 'wk@daspry.dev', accountId: 'acc-wk', authMode: 'chatgpt', planTier: 'GO', hasOAuthCreds: true }),
+    findMatchingProfile: () => cxProfiles[0]
+  };
+  const codexQuotaMock = {
+    getCachedMetric: () => ({ plan: 'GO', codex5h: '--', codex7d: '0%', codex7dWindowMins: 10080, updatedAt: now }),
+    getActiveQuotaSummary: async () => ({ summary: null, metric: null }),
+    getActiveAuthHealth: () => ({ authStatus: 'ok' }),
+    getPendingExternalAuthSync: () => null,
+    getActiveWorkSummary: () => ({ activeTurnCount: 1, totalBlockingCount: 1, activeThreadIds: ['t-1'], waitingApprovalCount: 0, waitingInputCount: 0, activeSubagentCount: 0, activeProcessCount: 0 }),
+    reconcileActiveCodexWorkAsync: async () => {},
+    refreshProfileQuota: async () => null,
+    buildCodexHoverTooltip: () => 'cx-hover'
+  };
+
+  const ctrl = new UIController(vaultMock, quotaMock, codexVaultMock, codexQuotaMock);
+  try {
+    // 1. Seed baseline at 20%, then burn to 4%: locally healed expired-reset standby MUST be live-probed
+    //    (not trusted blindly at 100%!) and skipped when the probe confirms 0%.
+    await ctrl.evaluateAutoFailover('antigravity', {
+      liveMetrics: { plan: 'PRO', gemini: '20%', claudeGpt: '90%', argon: '--', updatedAt: now }
+    });
+    const res = await ctrl.evaluateAutoFailover('antigravity', {
+      liveMetrics: { plan: 'PRO', gemini: '4%', claudeGpt: '90%', argon: '--', updatedAt: now + 1000 }
+    });
+    assert.equal(agyProbeCalls, 1, 'unconfirmed expired reset (<=90s cache) MUST force live pre-flight probe');
+    assert.equal(res.skippedReason, 'no-healthy-successor', 'must NOT cut blindly onto locally healed 0% standby');
+
+    // 2. handleTestAutoFailover skips cleanly BEFORE popping Cutoff/Drain QuickPick when all queued standbys are freshly depleted
+    warnings.length = 0;
+    quickPickCalls = 0;
+    await ctrl.handleTestAutoFailover('codex');
+    assert.equal(quickPickCalls, 0, 'handleTestAutoFailover must not pop QuickPick when zero viable standbys exist');
+    assert.ok(warnings.some((w) => w.includes('no eligible healthy standby')));
+
+    // 3. Repeated Codex usage_limit events on weekly-only account emit '7d Weekly' and obey 60s cooldown (1 warning, not 2)
+    warnings.length = 0;
+    ctrl.handleCodexTurnLifecycleEvent({ type: 'usage_limit', threadId: 't-wk-1' });
+    await new Promise((r) => setTimeout(r, 60));
+    ctrl.handleCodexTurnLifecycleEvent({ type: 'usage_limit', threadId: 't-wk-1' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(warnings.length, 1, 'repeated usage_limit with no healthy successor must respect 60s cooldown');
+    assert.ok(warnings[0].includes('7d Weekly'), `weekly-only Codex usage_limit must report 7d Weekly (got: ${warnings[0]})`);
+  } finally {
+    ctrl.dispose();
+    vscode.window.showWarningMessage = origShowWarn;
+    vscode.window.showQuickPick = origShowQuickPick;
+  }
+});
+
+test('v0.4.1 Round 2: strict handleToggleFailoverProfile guard, lastBurnedAntigravityPool fallback, and activeModelPool-aware handleTestAutoFailover', async () => {
+  const origShowInfo = vscode.window.showInformationMessage;
+  const origShowWarn = vscode.window.showWarningMessage;
+  const origShowQuickPick = vscode.window.showQuickPick;
+  const infos = [];
+  const warnings = [];
+  let quickPickCalls = 0;
+  vscode.window.showInformationMessage = async (msg) => {
+    infos.push(String(msg));
+    return undefined;
+  };
+  vscode.window.showWarningMessage = async (msg) => {
+    warnings.push(String(msg));
+    return undefined;
+  };
+  vscode.window.showQuickPick = async () => {
+    quickPickCalls++;
+    return undefined;
+  };
+
+  const now = Date.now();
+  const in2h = new Date(now + 2 * 3600_000).toISOString();
+  const agyProfiles = [
+    {
+      id: 'a-act',
+      name: 'Active Pro',
+      email: 'act@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '90%', claudeGpt: '90%', argon: '--', updatedAt: now },
+      updatedAt: now
+    },
+    {
+      id: 'a-conly',
+      name: 'Claude Only Pro',
+      email: 'conly@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: {
+        plan: 'PRO',
+        gemini: '0%',
+        gemini7d: '0%',
+        gemini7dReset: in2h,
+        claudeGpt: '100%',
+        claude7d: '100%',
+        argon: '--',
+        updatedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: 'a-gonly',
+      name: 'Gemini Only Pro',
+      email: 'gonly@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: {
+        plan: 'PRO',
+        gemini: '100%',
+        gemini7d: '100%',
+        claudeGpt: '0%',
+        claude7d: '0%',
+        claude7dReset: in2h,
+        argon: '--',
+        updatedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: 'a-nodata',
+      name: 'Unfetched Pro',
+      email: 'nodata@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: undefined,
+      updatedAt: now
+    },
+    {
+      id: 'a-full',
+      name: 'Full Pro',
+      email: 'full@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '80%', claudeGpt: '80%', argon: '--', updatedAt: now },
+      updatedAt: now
+    }
+  ];
+  let railState = {
+    antigravity: { enabled: false, queue: [] },
+    codex: { enabled: false, queue: [] }
+  };
+  let liveSummary = {
+    email: 'act@charlier.dev',
+    planTier: 'PRO',
+    groups: [],
+    activeModelPool: 'gemini',
+    fetchedAt: now
+  };
+
+  const vaultMock = {
+    listProfiles: () => agyProfiles,
+    getState: () => ({ activeProfileId: 'a-act', failoverRail: railState }),
+    getFailoverRail: (p) => railState[p] || { enabled: false, queue: [] },
+    setFailoverRail: (p, r) => { railState[p] = r; return r; },
+    getLiveSessionInfo: () => ({ email: 'act@charlier.dev', hasOAuthCreds: true }),
+    getLiveSessionInfoAsync: async () => ({ email: 'act@charlier.dev', hasOAuthCreds: true }),
+    invalidateLiveSessionCache: () => {}
+  };
+  const quotaMock = {
+    getCachedSummary: () => liveSummary,
+    getQuotaSummary: async () => liveSummary,
+    invalidate: () => {},
+    buildAccountsHoverTooltip: () => 'agy-hover'
+  };
+  const codexVaultMock = {
+    listProfiles: () => [],
+    getLiveSessionInfo: () => ({ hasOAuthCreds: false }),
+    findMatchingProfile: () => null
+  };
+  const codexQuotaMock = {
+    getCachedMetric: () => null,
+    getActiveQuotaSummary: async () => ({ summary: null, metric: null }),
+    getActiveAuthHealth: () => ({ authStatus: 'ok' }),
+    getPendingExternalAuthSync: () => null,
+    getActiveWorkSummary: () => ({ activeTurnCount: 0, totalBlockingCount: 0, activeThreadIds: [], waitingThreadIds: [], waitingApprovalCount: 0, waitingInputCount: 0, activeSubagentCount: 0, activeProcessCount: 0 }),
+    buildCodexHoverTooltip: () => 'cx-hover'
+  };
+
+  const ctrl = new UIController(vaultMock, quotaMock, codexVaultMock, codexQuotaMock);
+  ctrl.update = async () => {};
+  const switchedIds = [];
+  ctrl.performSwitch = async (id) => {
+    switchedIds.push(id);
+  };
+  try {
+    // 1. Active model is Gemini -> reject G 0% / C 100% standby and unfetched -- standby
+    await ctrl.handleToggleFailoverProfile('antigravity', 'a-conly');
+    assert.deepEqual(railState.antigravity.queue, [], 'must reject G 0% / C 100% standby when active model is Gemini');
+    assert.match(infos[infos.length - 1], /active model is Gemini/);
+
+    await ctrl.handleToggleFailoverProfile('antigravity', 'a-nodata');
+    assert.deepEqual(railState.antigravity.queue, [], 'must reject -- unknown quota standby until refreshed');
+    assert.match(infos[infos.length - 1], /Refresh limits to verify quota/);
+
+    // 2. Accept G 100% / C 0% standby when active model is Gemini
+    await ctrl.handleToggleFailoverProfile('antigravity', 'a-gonly');
+    assert.deepEqual(railState.antigravity.queue, ['a-gonly']);
+    assert.equal(railState.antigravity.enabled, true);
+
+    // 3. Switch active model to Claude -> clicking already-queued a-gonly MUST still remove it!
+    liveSummary = { ...liveSummary, activeModelPool: 'claude' };
+    await ctrl.handleToggleFailoverProfile('antigravity', 'a-gonly');
+    assert.deepEqual(railState.antigravity.queue, [], 'must always allow removing an already-queued mismatched chip');
+
+    // 4. Signal 2 fallback (lastBurnedAntigravityPool): when JetboxSubscribeToState activeModelPool is absent,
+    //    burning Gemini (90% -> 80%) sets lastBurnedAntigravityPool='gemini' and blocks a-conly while allowing a-gonly!
+    liveSummary = { email: 'act@charlier.dev', planTier: 'PRO', groups: [], fetchedAt: now };
+    await ctrl.evaluateAutoFailover('antigravity', {
+      liveMetrics: { plan: 'PRO', gemini: '90%', claudeGpt: '90%', argon: '--', updatedAt: now }
+    });
+    await ctrl.evaluateAutoFailover('antigravity', {
+      liveMetrics: { plan: 'PRO', gemini: '80%', claudeGpt: '90%', argon: '--', updatedAt: now + 1000 }
+    });
+    infos.length = 0;
+    await ctrl.handleToggleFailoverProfile('antigravity', 'a-conly');
+    assert.deepEqual(railState.antigravity.queue, [], 'lastBurnedAntigravityPool=gemini must reject G 0%/C 100% standby');
+    assert.match(infos[0], /active model is Gemini/);
+
+    // 5. handleTestAutoFailover respects activeModelPool:
+    //    5a) Only a-conly queued while active is Gemini -> fails fast before QuickPick
+    railState.antigravity = { enabled: true, queue: ['a-conly'] };
+    warnings.length = 0;
+    quickPickCalls = 0;
+    await ctrl.handleTestAutoFailover('antigravity');
+    assert.equal(quickPickCalls, 0);
+    assert.ok(warnings.some((w) => w.includes('no eligible healthy standby')));
+
+    //    5b) [a-conly, a-full] queued while active is Gemini -> skips a-conly and cuts straight to a-full!
+    railState.antigravity = { enabled: true, queue: ['a-conly', 'a-full'] };
+    switchedIds.length = 0;
+    await ctrl.handleTestAutoFailover('antigravity');
+    assert.deepEqual(switchedIds, ['a-full'], 'Test Autopilot Relay Cut must skip G 0%/C 100% and cut to Full Pro');
+
+    // 6. On-demand refreshActiveModelPoolFast updates active pool immediately on + Relay click (zero 15s TTL lag)
+    railState.antigravity = { enabled: false, queue: [] };
+    liveSummary = { email: 'act@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now };
+    quotaMock.refreshActiveModelPoolFast = async () => {
+      liveSummary = { ...liveSummary, activeModelPool: 'claude' };
+      return 'claude';
+    };
+    await ctrl.handleToggleFailoverProfile('antigravity', 'a-conly');
+    assert.deepEqual(
+      railState.antigravity.queue,
+      ['a-conly'],
+      'refreshActiveModelPoolFast must pick up fresh Claude dropdown selection immediately on + Relay click'
+    );
+  } finally {
+    ctrl.dispose();
+    vscode.window.showInformationMessage = origShowInfo;
+    vscode.window.showWarningMessage = origShowWarn;
+    vscode.window.showQuickPick = origShowQuickPick;
+  }
+});
+
+test('v0.4.1 Full-Lifecycle E2E Simulation: Claude->Gemini flip on focus tick, stale-button rejection repaint, Gemini depletion skip #1->#2, and fallback prune disarm', async () => {
+  const origShowInfo = vscode.window.showInformationMessage;
+  const origShowWarn = vscode.window.showWarningMessage;
+  const origSetSb = vscode.window.setStatusBarMessage;
+  const infos = [];
+  vscode.window.showInformationMessage = async (msg) => {
+    infos.push(String(msg));
+    return undefined;
+  };
+  vscode.window.showWarningMessage = async () => undefined;
+  vscode.window.setStatusBarMessage = () => ({ dispose: () => {} });
+
+  const now = Date.now();
+  const in2h = new Date(now + 2 * 3600_000).toISOString();
+  const profiles = [
+    {
+      id: 'p-act',
+      name: 'Active Pro',
+      email: 'act@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '40%', claudeGpt: '90%', argon: '--', updatedAt: now },
+      updatedAt: now
+    },
+    {
+      id: 'p-conly',
+      name: 'Claude Only Pro',
+      email: 'conly@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '0%', gemini7d: '0%', gemini7dReset: in2h, claudeGpt: '100%', claude7d: '100%', argon: '--', updatedAt: now },
+      updatedAt: now
+    },
+    {
+      id: 'p-conly2',
+      name: 'Claude Only 2',
+      email: 'conly2@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '0%', gemini7d: '0%', gemini7dReset: in2h, claudeGpt: '100%', claude7d: '100%', argon: '--', updatedAt: now },
+      updatedAt: now
+    },
+    {
+      id: 'p-full',
+      name: 'Full Pro',
+      email: 'full@charlier.dev',
+      planOverride: 'PRO',
+      cachedQuota: { plan: 'PRO', gemini: '90%', claudeGpt: '90%', argon: '--', updatedAt: now },
+      updatedAt: now
+    }
+  ];
+  let railState = {
+    antigravity: { enabled: false, queue: [] },
+    codex: { enabled: false, queue: [] }
+  };
+  let liveSummary = {
+    email: 'act@charlier.dev',
+    planTier: 'PRO',
+    groups: [],
+    activeModelPool: 'claude',
+    fetchedAt: now
+  };
+  let dropdownPool = 'claude';
+  let updateCalls = 0;
+  let scheduleUpdateCalls = 0;
+  const switchedTo = [];
+
+  // Deliberately omit `pruneProfileFromFailoverRail` to verify UIController fallback disarm!
+  const vaultMock = {
+    listProfiles: () => profiles,
+    getState: () => ({ activeProfileId: 'p-act', failoverRail: railState }),
+    getFailoverRail: (p) => railState[p] || { enabled: false, queue: [] },
+    setFailoverRail: (p, r) => { railState[p] = r; return r; },
+    getLiveSessionInfo: () => ({ email: 'act@charlier.dev', hasOAuthCreds: true }),
+    getLiveSessionInfoAsync: async () => ({ email: 'act@charlier.dev', hasOAuthCreds: true }),
+    invalidateLiveSessionCache: () => {}
+  };
+  const quotaMock = {
+    getCachedSummary: () => liveSummary,
+    getQuotaSummary: async () => liveSummary,
+    invalidate: () => {},
+    refreshActiveModelPoolFast: async () => {
+      liveSummary = { ...liveSummary, activeModelPool: dropdownPool };
+      return dropdownPool;
+    },
+    buildAccountsHoverTooltip: () => 'agy-hover'
+  };
+  const codexVaultMock = {
+    listProfiles: () => [],
+    getLiveSessionInfo: () => ({ hasOAuthCreds: false }),
+    findMatchingProfile: () => null
+  };
+  const codexQuotaMock = {
+    getCachedMetric: () => null,
+    getActiveQuotaSummary: async () => ({ summary: null, metric: null }),
+    getActiveAuthHealth: () => ({ authStatus: 'ok' }),
+    getPendingExternalAuthSync: () => null,
+    getActiveWorkSummary: () => ({ activeTurnCount: 0, totalBlockingCount: 0, activeThreadIds: [], waitingThreadIds: [], waitingApprovalCount: 0, waitingInputCount: 0, activeSubagentCount: 0, activeProcessCount: 0 }),
+    buildCodexHoverTooltip: () => 'cx-hover'
+  };
+
+  const ctrl = new UIController(vaultMock, quotaMock, codexVaultMock, codexQuotaMock);
+  ctrl.update = async () => {
+    updateCalls++;
+  };
+  ctrl.scheduleUpdate = () => {
+    scheduleUpdateCalls++;
+  };
+  ctrl.performSwitch = async (id) => {
+    switchedTo.push(id);
+  };
+
+  try {
+    // Step 1: On Claude, user queues [p-conly, p-full]
+    await ctrl.handleToggleFailoverProfile('antigravity', 'p-conly');
+    await ctrl.handleToggleFailoverProfile('antigravity', 'p-full');
+    assert.deepEqual(railState.antigravity, { enabled: true, queue: ['p-conly', 'p-full'] });
+
+    // Step 2: User flips Antigravity dropdown Claude -> Gemini; within 15s TTL, focus tick detects flip via <5ms fast probe & repaints
+    dropdownPool = 'gemini';
+    scheduleUpdateCalls = 0;
+    await ctrl.runAutoRefreshTick({ forceActive: true, maxActiveAgeMs: 60_000 });
+    assert.equal(liveSummary.activeModelPool, 'gemini', 'focus tick must pick up fresh Gemini dropdown within 15s TTL');
+    assert.ok(scheduleUpdateCalls >= 1, 'focus tick must schedule repaint when activeModelPool flipped');
+
+    // Step 3: Simulate stale UI click right after Claude -> Gemini flip on unqueued p-conly2:
+    //         must reject with explanation AND trigger immediate repaint (update) so button turns grey!
+    liveSummary = { ...liveSummary, activeModelPool: 'claude' };
+    dropdownPool = 'gemini';
+    updateCalls = 0;
+    infos.length = 0;
+    await ctrl.handleToggleFailoverProfile('antigravity', 'p-conly2');
+    assert.deepEqual(railState.antigravity.queue, ['p-conly', 'p-full'], 'must not add p-conly2 on Gemini');
+    assert.match(infos[0], /active model is Gemini/);
+    assert.equal(updateCalls, 1, 'rejecting stale-enabled button after model flip must repaint Cockpit immediately');
+
+    // Step 4 (HIGH blast-radius catch): no-healthy-successor throttles warning toast ONLY (lastNoSuccessorWarnAt),
+    // never blocking a real recovery cut 2s later once a healthy standby joins/recovers!
+    const warnings = [];
+    vscode.window.showWarningMessage = async (msg) => {
+      warnings.push(String(msg));
+      return undefined;
+    };
+    railState.antigravity = { enabled: true, queue: ['p-conly'] };
+    switchedTo.length = 0;
+    const noSucc1 = await ctrl.evaluateAutoFailover('antigravity', {
+      forceDepletedTrigger: { poolKey: 'gemini', poolLabel: 'Gemini', prevPct: 10, currPct: 0 },
+      now: now + 500
+    });
+    assert.equal(noSucc1.skippedReason, 'no-healthy-successor');
+    assert.equal(warnings.length, 1, 'first no-healthy-successor must warn');
+    await ctrl.evaluateAutoFailover('antigravity', {
+      forceDepletedTrigger: { poolKey: 'gemini', poolLabel: 'Gemini', prevPct: 10, currPct: 0 },
+      now: now + 600
+    });
+    assert.equal(warnings.length, 1, 'repeated no-healthy-successor within 60s must throttle warning toast');
+    // 2 seconds later, Active Pro burns Gemini 40% -> 4% with [p-conly, p-full] queued:
+    // MUST NOT be blocked by the prior no-healthy-successor, skips #1 (p-conly: G 0%/C 100%), and cuts to #2 (p-full)!
+    railState.antigravity = { enabled: true, queue: ['p-conly', 'p-full'] };
+    await ctrl.evaluateAutoFailover('antigravity', {
+      liveMetrics: { plan: 'PRO', gemini: '40%', claudeGpt: '90%', argon: '--', updatedAt: now },
+      now: now + 1500
+    });
+    const cutRes = await ctrl.evaluateAutoFailover('antigravity', {
+      liveMetrics: { plan: 'PRO', gemini: '4%', claudeGpt: '90%', argon: '--', updatedAt: now + 2000 },
+      now: now + 2000
+    });
+    assert.equal(cutRes.triggered, true);
+    assert.equal(cutRes.skippedReason, undefined, 'no-healthy-successor must NEVER lock out a real recovery cut');
+    assert.deepEqual(switchedTo, ['p-full'], 'Gemini depletion must skip #1 (G 0%/C 100%) and cut immediately to #2 (Full Pro)');
+
+    // Step 5: Fallback pruneProfileFromFailoverRailSafe disarms enabled=false when last queued profile becomes active
+    railState.antigravity = { enabled: true, queue: ['p-full'] };
+    ctrl.onProfileBecameActiveInIde('antigravity', 'p-full');
+    assert.deepEqual(
+      railState.antigravity,
+      { enabled: false, queue: [] },
+      'fallback pruneProfileFromFailoverRailSafe must disarm enabled=false when queue hits []'
+    );
+
+    // Step 6 (LOW blast-radius catch): handleTestAutoFailover hydrates null cachedSummary before pool check
+    liveSummary = null;
+    let coldFetchCount = 0;
+    quotaMock.getQuotaSummary = async () => {
+      coldFetchCount++;
+      liveSummary = { email: 'act@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now };
+      return liveSummary;
+    };
+    railState.antigravity = { enabled: true, queue: ['p-conly'] };
+    warnings.length = 0;
+    switchedTo.length = 0;
+    await ctrl.handleTestAutoFailover('antigravity');
+    assert.equal(coldFetchCount, 1, 'cold/invalidated cachedSummary must hydrate before checking activeModelPool');
+    assert.deepEqual(switchedTo, [], 'hydrated Gemini pool must reject G 0%/C 100% standby in handleTestAutoFailover');
+
+    // Step 7: Persistent state stream pushes real-time activeModelPool repaints into BOTH Cockpit and Hover Matrix,
+    //         and honors intentional pool-neutral null (parallel Gemini+Claude tabs) over stale lastBurnedAntigravityPool!
+    let streamCb = null;
+    quotaMock.startStateStream = (cb) => {
+      streamCb = cb;
+    };
+    const sidebarPools = [];
+    const hoverPools = [];
+    quotaMock.buildAccountsHoverTooltip = (_p, _a, _e, _q, _c, _r, _t, poolOverride) => {
+      hoverPools.push(poolOverride);
+      return `agy-hover:${poolOverride}`;
+    };
+    ctrl.attachSidebar({ render: (st) => sidebarPools.push(st.antigravity.activeModelPool) });
+    ctrl.lastFrame = {
+      showStatusBarQuota: true,
+      agy: {
+        profiles,
+        activeProfile: profiles[0],
+        live: { email: 'act@charlier.dev', hasOAuthCreds: true },
+        authenticated: true,
+        isUnsaved: false,
+        metrics: profiles[0].cachedQuota,
+        cliProfileId: null,
+        quota: { email: 'act@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now }
+      },
+      codex: {
+        profiles: [],
+        activeProfile: null,
+        live: { hasOAuthCreds: false },
+        authenticated: false,
+        isUnsaved: false,
+        metrics: null,
+        cliProfileId: null
+      }
+    };
+    // Seed a stale lastBurnedAntigravityPool='gemini' to prove intentional null does NOT fall through!
+    ctrl.lastBurnedAntigravityPool = { identityKey: 'p-act', pool: 'gemini', at: now };
+    ctrl.startAntigravityStateStream();
+    assert.ok(typeof streamCb === 'function', 'startAntigravityStateStream must register listener');
+    streamCb('claude');
+    streamCb('gemini');
+    streamCb(null);
+    assert.deepEqual(sidebarPools, ['claude', 'gemini', null], 'Cockpit must receive instant real-time pool updates including intentional null');
+    assert.deepEqual(hoverPools, ['claude', 'gemini', null], 'Hover Matrix must receive matching instant real-time pool updates');
+  } finally {
+    ctrl.dispose();
+    vscode.window.showInformationMessage = origShowInfo;
+    vscode.window.showWarningMessage = origShowWarn;
+    vscode.window.setStatusBarMessage = origSetSb;
+  }
+});
+
+test('v0.4.1 Paranoid Audit UI Guards: Alt+Tab auth-gate throttle, unsaved revoked Codex first-render RE-AUTH, transient-null Later preservation, QuickPick safety, and empty refreshQuota', async () => {
+  const origSetSb = vscode.window.setStatusBarMessage;
+  const sbMsgs = [];
+  vscode.window.setStatusBarMessage = (m) => { sbMsgs.push(String(m)); };
+
+  let agyLive = { email: 'unv@charlier.dev', hasOAuthCreds: true, authStatus: 'unverified' };
+  let agyProbeCalls = 0;
+  let codexLive = { email: 'rev@charlier.dev', accountId: 'acc-rev', authMode: 'chatgpt', hasOAuthCreds: true };
+  let codexActiveHealth = null;
+  let agyProfiles = [];
+  let codexProfiles = [];
+
+  const vaultMock = {
+    getState: () => ({ selectedProvider: 'antigravity', activeProfileId: null, activeCodexProfileId: null }),
+    listProfiles: () => agyProfiles,
+    getLiveSessionInfo: () => agyLive,
+    getLiveSessionInfoAsync: async () => agyLive,
+    invalidateLiveSessionCache: () => {},
+    setSelectedProvider: () => {},
+    getFailoverRail: () => ({ enabled: false, queue: [] })
+  };
+  const quotaMock = {
+    getCachedSummary: () => ({ email: 'unv@charlier.dev', planTier: 'UNKNOWN', authStatus: 'unverified', groups: [], fetchedAt: Date.now() }),
+    getQuotaSummary: async () => ({ email: 'unv@charlier.dev', planTier: 'UNKNOWN', authStatus: 'unverified', groups: [], fetchedAt: Date.now() }),
+    invalidate: () => {},
+    probeActiveAccountHealth: async () => { agyProbeCalls++; return 'unverified'; },
+    getActiveAuthHealth: () => ({ authStatus: 'unverified' }),
+    buildAccountsHoverTooltip: () => 'agy-hover',
+    refreshAllInactiveProfiles: async () => {}
+  };
+  const codexVaultMock = {
+    listProfiles: () => codexProfiles,
+    getLiveSessionInfo: () => codexLive,
+    findMatchingProfile: () => null,
+    invalidateLiveSessionCache: () => {}
+  };
+  const codexQuotaMock = {
+    getCachedMetric: () => null,
+    getActiveQuotaSummary: async () => {
+      codexActiveHealth = { authStatus: 'revoked', authErrorCode: 'token_revoked', authErrorMessage: 'Revoked' };
+      return { summary: null, metric: null };
+    },
+    getActiveAuthHealth: () => codexActiveHealth,
+    invalidateCache: () => {},
+    getPendingExternalAuthSync: () => null,
+    getActiveWorkSummary: () => ({ activeTurnCount: 0, totalBlockingCount: 0, activeThreadIds: [], waitingThreadIds: [], waitingApprovalCount: 0, waitingInputCount: 0, activeSubagentCount: 0, activeProcessCount: 0 }),
+    buildCodexHoverTooltip: () => 'cx-hover',
+    refreshAllProfiles: async () => 0
+  };
+
+  const ctrl = new UIController(vaultMock, quotaMock, codexVaultMock, codexQuotaMock);
+  try {
+    // 1. First render of unsaved revoked Codex session must surface RE-AUTH on render #1
+    await ctrl.update(false);
+    assert.equal(ctrl.lastFrame?.codex.live.authStatus, 'revoked', 'unsaved revoked Codex session must re-read authStatus after failed initial probe');
+
+    // 2. Transient live.email === null frame must NOT wipe persisted "Later" dismissal
+    ctrl.promptedEmails.add('unv@charlier.dev');
+    ctrl.activeUnsavedAgyEmail = 'unv@charlier.dev';
+    agyLive = { email: undefined, hasOAuthCreds: false };
+    await ctrl.update(true);
+    assert.equal(ctrl.activeUnsavedAgyEmail, 'unv@charlier.dev', 'transient null frame must preserve activeUnsavedAgyEmail');
+    agyLive = { email: 'unv@charlier.dev', hasOAuthCreds: true, authStatus: 'unverified' };
+    await ctrl.update(true);
+    assert.equal(ctrl.promptedEmails.has('unv@charlier.dev'), true, 'persisted Later dismissal must survive transient null frame');
+
+    // 3. Alt+Tab focus recovery throttles unrecovered auth-gate bursts (>=5s cooldown, zero 450ms duplicate!)
+    await ctrl.probeFocusedAuthRecoveryNow(true);
+    assert.equal(agyProbeCalls, 1, 'first focus return probes immediately at 0ms');
+    await ctrl.probeFocusedAuthRecoveryNow(true);
+    assert.equal(agyProbeCalls, 1, 'second Alt+Tab within 5s must be throttled');
+
+    // 4. Antigravity QuickPick gates unsaved Save row on Boolean(live.email) and hides Refresh All when empty & signed out
+    const qpNoEmail = ctrl.buildAntigravityQuickPickItems([], null, { hasOAuthCreds: true }, true, { email: 'other@charlier.dev', planTier: 'UNKNOWN', groups: [] });
+    assert.equal(qpNoEmail.some((i) => i.action === 'save'), false, 'unidentified session without live.email must NOT offer broken Save row');
+    const qpSignedOut = ctrl.buildAntigravityQuickPickItems([], null, { hasOAuthCreds: false }, false, null);
+    assert.equal(qpSignedOut.some((i) => i.action === 'refresh'), false, '0-profile signed-out QuickPick must hide Refresh All');
+    assert.equal(qpSignedOut.some((i) => i.label.includes('Add Antigravity Account')), true, '0-profile QuickPick must say Add Antigravity Account');
+
+    // 5. refreshQuota with 0 profiles & signed out reports clean empty notice
+    agyLive = { hasOAuthCreds: false };
+    codexLive = { hasOAuthCreds: false };
+    await ctrl.refreshQuota();
+    assert.ok(sbMsgs.some((m) => m.includes('No saved or active accounts to refresh.')), 'empty refreshQuota must say No saved or active accounts to refresh');
+  } finally {
+    ctrl.dispose();
+    vscode.window.setStatusBarMessage = origSetSb;
+  }
+});

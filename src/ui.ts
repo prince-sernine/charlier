@@ -33,10 +33,12 @@ import {
   CodexVault,
   CodexQuotaService,
   CodexTurnLifecycleEvent,
+  formatCodexTierLabel,
   healExpiredCodexMetric
 } from './codex';
 import {
   ActiveProviderId,
+  AntigravityModelPool,
   CachedQuotaMetric,
   FailoverRailConfig,
   LiveSessionInfo,
@@ -70,6 +72,7 @@ import {
   CodexSwitchMode,
   FAILOVER_DEFAULT_THRESHOLD_PCT,
   FailoverDepletionTrigger,
+  assessStandbyFailoverReadiness,
   clampFailoverThreshold,
   codexMetricForDisplay,
   detectFailoverDepletionTrigger,
@@ -77,6 +80,7 @@ import {
   formatAntigravityStatusBarSummary,
   formatPlanBadgeLabel,
   formatUnifiedStatusBarText,
+  hasUnconfirmedExpiredReset,
   isAntigravityAuthGateStatus,
   isCodexAuthGateStatus,
   isProfileEligibleForFailoverRail,
@@ -85,6 +89,7 @@ import {
   needsCodexLiveProbe,
   percentFromFraction,
   percentFromText,
+  pickKnownPlan,
   quotaMatchesIdentity,
   resolveAntigravityMidTurnAutoContinue,
   resolveAntigravityPoolWindows,
@@ -243,10 +248,28 @@ export class UIController implements vscode.Disposable {
   private lastObservedFailoverPools: Partial<
     Record<ActiveProviderId, { identityKey: string; pools: Record<string, number> }>
   > = {};
+  private lastBurnedAntigravityPool: {
+    identityKey: string;
+    pool: AntigravityModelPool;
+    at: number;
+  } | null = null;
   private lastAutoFailoverAt: Record<ActiveProviderId, number> = {
     antigravity: 0,
     codex: 0
   };
+  private lastNoSuccessorWarnAt: Record<ActiveProviderId, number> = {
+    antigravity: 0,
+    codex: 0
+  };
+  private lastFailedFailoverProbeAt = new Map<string, number>();
+  private lastFocusAuthGateProbeAt: Record<ActiveProviderId, number> = {
+    antigravity: 0,
+    codex: 0
+  };
+  private lastVerifyUrgentProbeAt = 0;
+  private unsavedAgyEmptySince = 0;
+  private unsavedCodexEmptySince = 0;
+  private hijackOpenTimers = new Set<NodeJS.Timeout>();
   private lastAutoFailoverFromProfileId: Partial<Record<ActiveProviderId, string | null>> = {};
   private pendingCodexUsageLimitChats = new Set<string>();
   private pendingCodexUsageLimitGoals = new Set<string>();
@@ -609,7 +632,7 @@ export class UIController implements vscode.Disposable {
           }
         } else if (verifyOnly) {
           this.vault.invalidateLiveSessionCache?.();
-          let summary = await this.quotaService.getQuotaSummary?.(true).catch(() => null);
+          let summary = await this.quotaService.getQuotaSummary?.(Boolean(urgentProbe)).catch(() => null);
           if (this.disposed) return;
           if (
             summary &&
@@ -624,12 +647,15 @@ export class UIController implements vscode.Disposable {
             return;
           }
           // On window focus return (e.g. returning from Google verification in browser),
-          // probe Cloud Code directly in case the local `agy` daemon hasn't invalidated its
-          // cached VALIDATION_REQUIRED state yet.
+          // probe Cloud Code directly (throttled to >=5s) in case the local `agy` daemon
+          // hasn't invalidated its cached VALIDATION_REQUIRED state yet.
+          const nowVerify = Date.now();
           if (
             urgentProbe &&
+            nowVerify - this.lastVerifyUrgentProbeAt >= 2500 &&
             typeof (this.quotaService as any).probeActiveAccountHealth === 'function'
           ) {
+            this.lastVerifyUrgentProbeAt = nowVerify;
             const live = await this.vault.getLiveSessionInfoAsync?.().catch(() => null);
             const activeId = this.vault.getState?.()?.activeProfileId || null;
             const profilesBefore = this.vault.listProfiles?.() || [];
@@ -647,16 +673,23 @@ export class UIController implements vscode.Disposable {
               .catch(() => null);
             if (this.disposed) return;
             if (probeStatus === 'ok') {
+              this.lastVerifyUrgentProbeAt = 0;
+              this.lastFocusAuthGateProbeAt.antigravity = 0;
               this.quotaService.invalidate?.();
+              const freshProf = activeProf
+                ? this.vault.listProfiles?.().find((p) => p.id === activeProf.id) || {
+                    ...activeProf,
+                    authStatus: 'ok' as const
+                  }
+                : null;
               if (
-                activeProf &&
+                freshProf &&
                 typeof (this.quotaService as any).refreshInactiveProfile === 'function'
               ) {
                 await (this.quotaService as any)
-                  .refreshInactiveProfile(activeProf, this.vault, true)
+                  .refreshInactiveProfile(freshProf, this.vault, true)
                   .catch(() => null);
               }
-              summary = await this.quotaService.getQuotaSummary?.(true).catch(() => null);
               if (this.disposed) return;
               detected = true;
               this.antigravityPanelOnAuthGate = false;
@@ -787,7 +820,7 @@ export class UIController implements vscode.Disposable {
     return { antigravity: agyGated, codex: codexGated };
   }
 
-  private async probeFocusedAuthRecoveryNow(allowFollowUp = true): Promise<void> {
+  private async probeFocusedAuthRecoveryNow(_allowFollowUp = true): Promise<void> {
     if (
       this.disposed ||
       this.switchesInFlight.size > 0 ||
@@ -800,12 +833,22 @@ export class UIController implements vscode.Disposable {
       return;
     }
 
+    const now = Date.now();
+    const shouldProbeAgy =
+      gated.antigravity && now - this.lastFocusAuthGateProbeAt.antigravity >= 5000;
+    const shouldProbeCodex =
+      gated.codex && now - this.lastFocusAuthGateProbeAt.codex >= 5000;
+    if (!shouldProbeAgy && !shouldProbeCodex) {
+      return;
+    }
+
     this.focusAuthGateProbeInFlight = true;
     try {
       const tasks: Array<Promise<unknown>> = [];
       let recoveredAny = false;
 
-      if (gated.antigravity) {
+      if (shouldProbeAgy) {
+        this.lastFocusAuthGateProbeAt.antigravity = now;
         tasks.push(
           (async () => {
             this.vault.invalidateLiveSessionCache?.();
@@ -840,16 +883,22 @@ export class UIController implements vscode.Disposable {
                 .catch(() => null);
               if (this.disposed) return;
               if (status === 'ok') {
+                this.lastFocusAuthGateProbeAt.antigravity = 0;
                 this.quotaService.invalidate?.();
+                const freshProf = activeProf
+                  ? this.vault.listProfiles?.().find((p) => p.id === activeProf.id) || {
+                      ...activeProf,
+                      authStatus: 'ok' as const
+                    }
+                  : null;
                 if (
-                  activeProf &&
+                  freshProf &&
                   typeof (this.quotaService as any).refreshInactiveProfile === 'function'
                 ) {
                   await (this.quotaService as any)
-                    .refreshInactiveProfile(activeProf, this.vault, true)
+                    .refreshInactiveProfile(freshProf, this.vault, true)
                     .catch(() => null);
                 }
-                await this.quotaService.getQuotaSummary?.(true).catch(() => null);
                 recoveredAny = true;
                 this.antigravityPanelOnAuthGate = false;
                 if (wasUnverifiedBefore && activeProf) {
@@ -867,7 +916,8 @@ export class UIController implements vscode.Disposable {
         );
       }
 
-      if (gated.codex) {
+      if (shouldProbeCodex) {
+        this.lastFocusAuthGateProbeAt.codex = now;
         tasks.push(
           (async () => {
             this.codexVault.invalidateLiveSessionCache?.();
@@ -881,6 +931,7 @@ export class UIController implements vscode.Disposable {
                 .getActiveQuotaSummary?.(this.codexVault, true)
                 .catch(() => null);
               if (res?.metric) {
+                this.lastFocusAuthGateProbeAt.codex = 0;
                 recoveredAny = true;
                 this.codexPanelOnAuthGate = false;
               }
@@ -897,20 +948,6 @@ export class UIController implements vscode.Disposable {
           this.focusAuthGateFollowUpTimer = null;
         }
         await this.update(true);
-        return;
-      }
-
-      if (allowFollowUp && this.windowFocused && !this.disposed) {
-        if (this.focusAuthGateFollowUpTimer) {
-          clearTimeout(this.focusAuthGateFollowUpTimer);
-        }
-        this.focusAuthGateFollowUpTimer = setTimeout(() => {
-          this.focusAuthGateFollowUpTimer = null;
-          if (!this.disposed && this.windowFocused) {
-            void this.probeFocusedAuthRecoveryNow(false);
-          }
-        }, 450);
-        (this.focusAuthGateFollowUpTimer as any)?.unref?.();
       }
     } finally {
       this.focusAuthGateProbeInFlight = false;
@@ -1140,6 +1177,51 @@ export class UIController implements vscode.Disposable {
     );
   }
 
+  public startAntigravityStateStream(): void {
+    if (this.disposed) return;
+    const startFn = (this.quotaService as any).startStateStream;
+    if (typeof startFn !== 'function') return;
+    startFn.call(this.quotaService, (nextPool: AntigravityModelPool | null | undefined) => {
+      if (
+        this.disposed ||
+        this.switchesInFlight.has('antigravity') ||
+        this.pendingAntigravityExternalSync
+      ) {
+        return;
+      }
+      if (this.lastFrame) {
+        const agyTargetEmail =
+          this.lastFrame.agy.activeProfile?.email || this.lastFrame.agy.live.email || null;
+        if (
+          this.lastFrame.agy.quota &&
+          (!this.lastFrame.agy.quota.email ||
+            !agyTargetEmail ||
+            quotaMatchesIdentity(this.lastFrame.agy.quota.email, agyTargetEmail))
+        ) {
+          if (nextPool === undefined) {
+            const { activeModelPool: _drop, ...restQuota } = this.lastFrame.agy.quota;
+            this.lastFrame.agy.quota = restQuota;
+          } else {
+            this.lastFrame.agy.quota = {
+              ...this.lastFrame.agy.quota,
+              activeModelPool: nextPool
+            };
+          }
+        } else if (!this.lastFrame.agy.quota && this.quotaService.getCachedSummary?.()) {
+          if (this.selectedProvider === 'antigravity') {
+            this.scheduleUpdate(25, false);
+          }
+          return;
+        }
+        if (this.selectedProvider === 'antigravity') {
+          this.renderFrame(this.lastFrame);
+        }
+      } else if (this.selectedProvider === 'antigravity') {
+        this.scheduleUpdate(25, false);
+      }
+    });
+  }
+
   public startAutoRefreshLoop(): void {
     this.stopAutoRefreshLoop();
     if (this.disposed) return;
@@ -1300,6 +1382,7 @@ export class UIController implements vscode.Disposable {
           if (this.pendingAntigravityDrain) {
             void this.pollAntigravityDrainOnce().catch(() => {});
           }
+          void (this.quotaService as any).reconcileRunningModelLockNow?.().catch(() => {});
           const elapsed = now - this.lastActivityRefreshAt.antigravity;
           if (elapsed < 8_000) {
             // Trailing reschedule so a write at turn-start never drops the post-turn 5h burn sync.
@@ -1450,6 +1533,23 @@ export class UIController implements vscode.Disposable {
               })
               .catch(() => null)
           );
+        } else if (
+          cachedAgy &&
+          (forceActive || isFocusedOrRecent) &&
+          typeof (this.quotaService as any).refreshActiveModelPoolFast === 'function'
+        ) {
+          const prevPool = cachedAgy.activeModelPool ?? null;
+          tasks.push(
+            (this.quotaService as any)
+              .refreshActiveModelPoolFast(200)
+              .then((nextPool: AntigravityModelPool | null) => {
+                if (!this.disposed && nextPool !== prevPool) {
+                  shouldRepaint = true;
+                }
+                return nextPool;
+              })
+              .catch(() => null)
+          );
         }
       }
       if (armedUnfocusedAgyOnly) {
@@ -1513,7 +1613,7 @@ export class UIController implements vscode.Disposable {
         shouldRepaint = true;
         tasks.push(
           (this.codexQuotaService as any)
-            .refreshProfileIds(claimedCodex, this.codexVault)
+            .refreshProfileIds(claimedCodex, this.codexVault, false)
             .catch(() => 0)
         );
       }
@@ -1550,7 +1650,7 @@ export class UIController implements vscode.Disposable {
           this.lastCodexBackgroundRefreshAttempt = now;
           shouldRepaint = true;
           tasks.push(
-            this.codexQuotaService.refreshAllProfiles(this.codexVault).catch(() => 0)
+            this.codexQuotaService.refreshAllProfiles(this.codexVault, false).catch(() => 0)
           );
         }
       }
@@ -2228,6 +2328,14 @@ export class UIController implements vscode.Disposable {
             this.stopAwaitingLoginWatch();
           }
         }
+        if (
+          !this.pendingAntigravityExternalSync &&
+          agyQuota.email &&
+          agyLive.email &&
+          quotaMatchesIdentity(agyQuota.email, agyLive.email)
+        ) {
+          this.lastHydratedAntigravityEmail = agyQuota.email.trim().toLowerCase();
+        }
       }
       if (agyActiveProfile && agyQuota.email?.toLowerCase() === agyActiveProfile.email.toLowerCase()) {
         if (
@@ -2292,7 +2400,7 @@ export class UIController implements vscode.Disposable {
 
     // 2. Gather Codex state
     const codexProfiles = this.codexVault.listProfiles();
-    const codexLive = this.codexVault.getLiveSessionInfo();
+    let codexLive = this.codexVault.getLiveSessionInfo();
     const codexSvc = this.codexQuotaService as any;
 
     // Strict N-window in-RAM Hero pinning for Codex: resolve pending external sync BEFORE
@@ -2499,6 +2607,19 @@ export class UIController implements vscode.Disposable {
             this.notifyProfileReauthenticated('codex', latestProfile);
           }
           void this.evaluateAutoFailover('codex', { liveMetrics: initialRes.metric }).catch(() => {});
+        } else if (!isCodexReauthPending) {
+          const freshHealth =
+            typeof codexSvc.getActiveAuthHealth === 'function'
+              ? codexSvc.getActiveAuthHealth(codexLive)
+              : null;
+          if (freshHealth && (freshHealth.authStatus === 'revoked' || freshHealth.authStatus === 'expired')) {
+            codexLive = {
+              ...codexLive,
+              authStatus: freshHealth.authStatus,
+              authErrorCode: freshHealth.authErrorCode,
+              authErrorMessage: freshHealth.authErrorMessage
+            };
+          }
         }
       } else if (!fast && !cacheIsFresh) {
         const wasBrokenBeforeProbe = Boolean(
@@ -2612,6 +2733,7 @@ export class UIController implements vscode.Disposable {
     }
 
     if (agyIsUnsavedSession && agyLive.email) {
+      this.unsavedAgyEmptySince = 0;
       const normAgyEmail = agyLive.email.trim().toLowerCase();
       if (
         this.hasCompletedInitialUpdate &&
@@ -2624,11 +2746,21 @@ export class UIController implements vscode.Disposable {
       }
       this.activeUnsavedAgyEmail = normAgyEmail;
       void this.checkForNewUnsavedAccount('antigravity');
-    } else {
+    } else if (agyActiveProfile) {
+      this.unsavedAgyEmptySince = 0;
       this.activeUnsavedAgyEmail = null;
+    } else if (this.activeUnsavedAgyEmail) {
+      const nowEmpty = Date.now();
+      if (!this.unsavedAgyEmptySince) {
+        this.unsavedAgyEmptySince = nowEmpty;
+      } else if (nowEmpty - this.unsavedAgyEmptySince >= 10_000) {
+        this.activeUnsavedAgyEmail = null;
+        this.unsavedAgyEmptySince = 0;
+      }
     }
 
     if (codexIsUnsavedSession && (codexLive.email || codexLive.accountId)) {
+      this.unsavedCodexEmptySince = 0;
       const codexIdKey = `${(codexLive.accountId || '').toLowerCase()}::${(codexLive.email || '').toLowerCase()}`;
       if (
         this.hasCompletedInitialUpdate &&
@@ -2638,8 +2770,17 @@ export class UIController implements vscode.Disposable {
       }
       this.activeUnsavedCodexKey = codexIdKey;
       void this.checkForNewUnsavedAccount('codex');
-    } else {
+    } else if (codexActiveProfile) {
+      this.unsavedCodexEmptySince = 0;
       this.activeUnsavedCodexKey = null;
+    } else if (this.activeUnsavedCodexKey) {
+      const nowEmpty = Date.now();
+      if (!this.unsavedCodexEmptySince) {
+        this.unsavedCodexEmptySince = nowEmpty;
+      } else if (nowEmpty - this.unsavedCodexEmptySince >= 10_000) {
+        this.activeUnsavedCodexKey = null;
+        this.unsavedCodexEmptySince = 0;
+      }
     }
 
     this.hasCompletedInitialUpdate = true;
@@ -2680,8 +2821,64 @@ export class UIController implements vscode.Disposable {
     return result;
   }
 
+  private resolveActiveAntigravityModelPool(
+    summary?: QuotaSummary | null,
+    activeEmail?: string | null,
+    identityKey?: string | null,
+    activePlan?: string | null
+  ): AntigravityModelPool | null {
+    if ((activePlan || '').trim().toUpperCase() === 'FREE') {
+      return 'gemini';
+    }
+    const candidateSummary = summary ?? this.quotaService.getCachedSummary?.() ?? null;
+    const validSummary =
+      candidateSummary &&
+      (!candidateSummary.email ||
+        !activeEmail ||
+        quotaMatchesIdentity(candidateSummary.email, activeEmail))
+        ? candidateSummary
+        : null;
+    if (validSummary && validSummary.activeModelPool !== undefined) {
+      return validSummary.activeModelPool;
+    }
+    if (!candidateSummary || validSummary) {
+      const liveStreamPool = (this.quotaService as any).getLiveActiveModelPool?.(activeEmail);
+      if (liveStreamPool !== undefined) {
+        return liveStreamPool;
+      }
+    }
+    const maxBurnAgeMs = 90 * 60 * 1000;
+    if (
+      this.lastBurnedAntigravityPool &&
+      identityKey &&
+      this.lastBurnedAntigravityPool.identityKey === identityKey &&
+      Date.now() - this.lastBurnedAntigravityPool.at <= maxBurnAgeMs
+    ) {
+      return this.lastBurnedAntigravityPool.pool;
+    }
+    if (validSummary?.defaultModelPool) {
+      return validSummary.defaultModelPool;
+    }
+    return null;
+  }
+
   private renderFrame(frame: RenderFrame): void {
     const { agy, codex, showStatusBarQuota } = frame;
+    const agyIdentityKey =
+      agy.activeProfile?.id || (agy.live.email || agy.quota?.email || '').trim().toLowerCase();
+    const agyActivePlan = pickKnownPlan(
+      agy.activeProfile?.planOverride,
+      agy.quota?.planTier,
+      agy.metrics?.plan,
+      agy.activeProfile?.cachedQuota?.plan
+    );
+    const agyActiveModelPool = this.resolveActiveAntigravityModelPool(
+      agy.quota,
+      agy.activeProfile?.email || agy.live.email || null,
+      agyIdentityKey,
+      agyActivePlan
+    );
+
     if (this.selectedProvider === 'codex') {
       this.updateCodexStatusBar(
         codex.profiles,
@@ -2701,7 +2898,8 @@ export class UIController implements vscode.Disposable {
         agy.quota,
         agy.isUnsaved,
         showStatusBarQuota,
-        agy.metrics
+        agy.metrics,
+        agyActiveModelPool
       );
     }
 
@@ -2719,6 +2917,7 @@ export class UIController implements vscode.Disposable {
           failoverEnabled: agyRail.enabled,
           failoverQueue: agyRail.queue,
           failoverThresholdPct,
+          activeModelPool: agyActiveModelPool,
           pendingDrain: this.pendingAntigravityDrain
             ? {
                 targetProfileId: this.pendingAntigravityDrain.targetProfileId,
@@ -2905,7 +3104,8 @@ export class UIController implements vscode.Disposable {
     quota: QuotaSummary | null,
     isUnsavedSession: boolean,
     showStatusBarQuota: boolean,
-    liveMetrics: CachedQuotaMetric | null = null
+    liveMetrics: CachedQuotaMetric | null = null,
+    activeModelPool?: AntigravityModelPool | null
   ): void {
     let label: string;
     if (activeProfile) {
@@ -2950,7 +3150,9 @@ export class UIController implements vscode.Disposable {
       live.email,
       quota,
       agyClaimedIds,
-      agyFailoverRail
+      agyFailoverRail,
+      this.getFailoverThresholdPct(),
+      activeModelPool
     );
     this.applyUnifiedStatusBar(
       'antigravity',
@@ -2981,6 +3183,8 @@ export class UIController implements vscode.Disposable {
     let label: string;
     if (activeProfile) {
       label = this.truncate(activeProfile.name, 14);
+    } else if (isUnsavedSession && live.authMode === 'apikey') {
+      label = 'API Key*';
     } else if (isUnsavedSession && live.email) {
       const handle = live.email.includes('@')
         ? live.email.split('@')[0]
@@ -3001,11 +3205,12 @@ export class UIController implements vscode.Disposable {
     const needsVerification =
       !needsReauth && activeStatus === 'unverified';
     const activeCodexPlan =
-      activeProfile?.planOverride ||
-      liveMetrics?.plan ||
-      activeProfile?.cachedQuota?.plan ||
-      live.planTier ||
-      null;
+      pickKnownPlan(
+        activeProfile?.planOverride,
+        liveMetrics?.plan,
+        activeProfile?.cachedQuota?.plan,
+        live.planTier
+      ) || (activeProfile?.authMode === 'apikey' || live.authMode === 'apikey' ? 'API_KEY' : null);
     const codexLayout =
       showStatusBarQuota && liveMetrics
         ? resolveCodexWindowLayout(liveMetrics, activeCodexPlan)
@@ -3021,7 +3226,8 @@ export class UIController implements vscode.Disposable {
       liveMetrics,
       live,
       codexClaimedIds,
-      codexFailoverRail
+      codexFailoverRail,
+      this.getFailoverThresholdPct()
     );
     this.applyUnifiedStatusBar(
       'codex',
@@ -3288,8 +3494,19 @@ export class UIController implements vscode.Disposable {
 
     this.inFlightPromptKeys.add(promptKey);
     try {
+      const agyGate = resolveEffectiveAuthStatus(
+        agyLive.authStatus,
+        this.quotaService.getCachedSummary?.()?.authStatus,
+        (this.quotaService as any).getActiveAuthHealth?.(agyLive.email)?.authStatus
+      );
+      const agyGateNote =
+        agyGate === 'unverified'
+          ? ' - verification needed'
+          : agyGate === 'revoked' || agyGate === 'expired'
+            ? ' - re-auth required'
+            : '';
       const action = await vscode.window.showInformationMessage(
-        `New Antigravity account online (${agyLive.email}). Save it as a profile in your vault?`,
+        `New Antigravity account online (${agyLive.email}${agyGateNote}). Save it as a profile in your vault?`,
         'Save Profile',
         'Later'
       );
@@ -3333,9 +3550,17 @@ export class UIController implements vscode.Disposable {
     this.inFlightPromptKeys.add(promptKey);
     try {
       const displayLabel =
-        codexLive.email || codexLive.accountId || 'Codex Account';
+        codexLive.authMode === 'apikey'
+          ? `OpenAI API Key ${codexLive.email || ''}`.trim()
+          : codexLive.email || codexLive.accountId || 'Codex Account';
+      const codexGate = resolveEffectiveAuthStatus(
+        codexLive.authStatus,
+        (this.codexQuotaService as any).getActiveAuthHealth?.(codexLive)?.authStatus
+      );
+      const codexGateNote =
+        codexGate === 'revoked' || codexGate === 'expired' ? ' - re-auth required' : '';
       const action = await vscode.window.showInformationMessage(
-        `New OpenAI Codex account online (${displayLabel}). Save it as a profile in your vault?`,
+        `New OpenAI Codex account online (${displayLabel}${codexGateNote}). Save it as a profile in your vault?`,
         'Save Profile',
         'Later'
       );
@@ -3369,17 +3594,27 @@ export class UIController implements vscode.Disposable {
   ): ProfileQuickPickItem[] {
     const items: ProfileQuickPickItem[] = [];
 
-    if (authenticated && !activeProfile) {
+    const quotaMatchesLive = Boolean(
+      quota &&
+        quota.email &&
+        live.email &&
+        quotaMatchesIdentity(quota.email, live.email)
+    );
+    const liveQuotaPlan =
+      quotaMatchesLive && quota?.planTier && quota.planTier !== 'UNKNOWN'
+        ? formatPlanBadgeLabel(quota.planTier)
+        : null;
+
+    if (authenticated && !activeProfile && live.email) {
       items.push({
         label: '$(sparkle) Unsaved Antigravity Session',
         kind: vscode.QuickPickItemKind.Separator,
         action: 'noop'
       });
 
-      const liveEmail = live.email || 'Authenticated Session';
       items.push({
-        label: `$(add) Save "${liveEmail}" to Vault`,
-        description: quota ? `${quota.planTier} Plan` : 'Active now',
+        label: `$(add) Save "${live.email}" to Vault`,
+        description: liveQuotaPlan ? `${liveQuotaPlan} Plan` : 'Active now',
         detail:
           ' Snapshot your current Google login so you can switch back in 1 click',
         action: 'save',
@@ -3438,9 +3673,11 @@ export class UIController implements vscode.Disposable {
         );
         const profBroken = isAntigravityAuthGateStatus(prof.authStatus);
         const planName =
-          prof.planOverride ||
-          prof.cachedQuota?.plan ||
-          (isCurrent && quota ? quota.planTier : 'FREE');
+          pickKnownPlan(
+            prof.planOverride,
+            prof.cachedQuota?.plan,
+            isCurrent && quotaMatchesLive ? quota?.planTier : null
+          ) || 'UNKNOWN';
         const cq = profBroken
           ? prof.cachedQuota
           : healExpiredAntigravityMetric(prof.cachedQuota, planName);
@@ -3489,9 +3726,11 @@ export class UIController implements vscode.Disposable {
               ? '  ·  $(shield) VERIFY NEEDED'
               : '';
 
+        const planBadgeDesc =
+          planName !== 'UNKNOWN' ? `  ·  ${formatPlanBadgeLabel(planName)}` : '';
         items.push({
           label: `${isCurrent ? '$(check)' : '$(charlier-antigravity-star)'} ${prof.name}`,
-          description: `${prof.email}  ·  ${formatPlanBadgeLabel(planName)}${reauthTag}${cliTag}${nextTag}`,
+          description: `${prof.email}${planBadgeDesc}${reauthTag}${cliTag}${nextTag}`,
           detail: `    ${detailLine}`,
           action: isCurrent ? 'quota' : 'switch',
           profileId: prof.id,
@@ -3522,7 +3761,10 @@ export class UIController implements vscode.Disposable {
     });
 
     items.push({
-      label: '$(person-add) Add Another Antigravity Account',
+      label:
+        profiles.length === 0 && !authenticated
+          ? '$(person-add) Add Antigravity Account'
+          : '$(person-add) Add Another Antigravity Account',
       description: activeProfile
         ? `Auto-updates "${activeProfile.name}" & opens Google sign-in`
         : authenticated
@@ -3547,7 +3789,7 @@ export class UIController implements vscode.Disposable {
       });
     }
 
-    if (authenticated) {
+    if (authenticated && live.email) {
       items.push({
         label: activeProfile
           ? `$(cloud-upload) Update "${activeProfile.name}" Snapshot`
@@ -3561,18 +3803,20 @@ export class UIController implements vscode.Disposable {
     if ((quota && quota.groups.length > 0) || profiles.length > 0) {
       items.push({
         label: '$(pulse) Inspect Active Pool Limits & Reset Clocks',
-        description: quota ? `${quota.planTier} Plan` : 'Saved pools',
+        description: liveQuotaPlan ? `${liveQuotaPlan} Plan` : 'Saved pools',
         action: 'quota',
         provider: 'antigravity'
       });
     }
 
-    items.push({
-      label: '$(sync) Refresh All Antigravity Quotas',
-      description: 'Sync active daemon and background vault profiles',
-      action: 'refresh',
-      provider: 'antigravity'
-    });
+    if (profiles.length > 0 || authenticated) {
+      items.push({
+        label: '$(sync) Refresh All Antigravity Quotas',
+        description: 'Sync active daemon and background vault profiles',
+        action: 'refresh',
+        provider: 'antigravity'
+      });
+    }
 
     items.push({
       label: '$(chevron-up) Hover Status Bar Pill for Live Quota Overlay',
@@ -3803,7 +4047,7 @@ export class UIController implements vscode.Disposable {
           live.email || live.accountId || 'Authenticated Codex Session';
         items.push({
           label: `$(add) Save "${liveEmail}" to Vault`,
-          description: `${live.planTier || 'PLUS'} Plan`,
+          description: formatCodexTierLabel(live.planTier || 'UNKNOWN'),
           detail:
             ' Snapshot your current ~/.codex/auth.json login so you can switch back in 1 click',
           action: 'save',
@@ -3969,10 +4213,15 @@ export class UIController implements vscode.Disposable {
       });
 
       items.push({
-        label: '$(person-add) Add Another Codex Account',
+        label:
+          profiles.length === 0 && !authenticated
+            ? '$(person-add) Add Codex Account'
+            : '$(person-add) Add Another Codex Account',
         description: activeProfile
           ? `Backs up "${activeProfile.name}" & prepares new Codex login`
-          : 'Backs up ~/.codex/auth.json & prepares new Codex login',
+          : authenticated
+            ? 'Backs up ~/.codex/auth.json & prepares new Codex login'
+            : 'Open OpenAI Codex sign-in or run "codex login"',
         action: 'addAccount',
         provider: 'codex'
       });
@@ -3988,13 +4237,15 @@ export class UIController implements vscode.Disposable {
         });
       }
 
-      items.push({
-        label: '$(sync) Refresh All Codex Quotas',
-        description:
-          'Query live 5h & 7d wham/usage across all saved Codex profiles',
-        action: 'refresh',
-        provider: 'codex'
-      });
+      if (profiles.length > 0 || authenticated) {
+        items.push({
+          label: '$(sync) Refresh All Codex Quotas',
+          description:
+            'Query live 5h & 7d wham/usage across all saved Codex profiles',
+          action: 'refresh',
+          provider: 'codex'
+        });
+      }
 
       items.push({
         label: '$(chevron-up) Hover Status Bar Pill for Live Quota Overlay',
@@ -4578,10 +4829,19 @@ export class UIController implements vscode.Disposable {
       (ev.type === 'usage_limit' || ev.type === 'goal_usage_limited') &&
       this.isFailoverRailArmed('codex')
     ) {
+      const cxMetric = this.codexQuotaService.getCachedMetric?.() ?? null;
+      const cxLayout = resolveCodexWindowLayout(cxMetric, cxMetric?.plan);
+      const poolKey = !cxLayout.has5h && cxLayout.has7d ? 'codex7d' : 'codex5h';
+      const poolLabel =
+        !cxLayout.has5h && cxLayout.has7d
+          ? cxLayout.singleWindowKind === 'daily'
+            ? '24h Window'
+            : '7d Weekly'
+          : 'Codex limit';
       void this.evaluateAutoFailover('codex', {
         forceDepletedTrigger: {
-          poolKey: 'codex5h',
-          poolLabel: 'Codex limit',
+          poolKey,
+          poolLabel,
           currPct: 0,
           prevPct: 1
         },
@@ -4769,13 +5029,17 @@ export class UIController implements vscode.Disposable {
         const cachedHealth = checkHealth(candidate);
         const updatedAt = candidate.cachedQuota?.updatedAt || 0;
         const isStaleSnapshot = updatedAt <= 0 || now - updatedAt > 90_000;
-        if (cachedHealth === 'depleted' && !isStaleSnapshot) continue;
-        if (!isStaleSnapshot && cachedHealth === 'healthy') {
+        const unconfirmedReset = hasUnconfirmedExpiredReset('codex', candidate.cachedQuota, now, {
+          thresholdPct,
+          plan: candidate.planOverride || candidate.cachedQuota?.plan || null
+        });
+        if (cachedHealth === 'depleted' && !isStaleSnapshot && !unconfirmedReset) continue;
+        if (!isStaleSnapshot && !unconfirmedReset && cachedHealth === 'healthy') {
           selectedTarget = candidate;
           break;
         }
-        // After a >90s turn drain, run a bounded 3.5s pre-flight probe on stale/unknown standbys
-        // so Autopilot never cuts onto a 0% or revoked account.
+        // After a >90s turn drain or locally healed expired reset, run a bounded 3.5s pre-flight
+        // probe so Autopilot never cuts blindly onto a 0% or revoked account.
         if (typeof this.codexQuotaService.refreshProfileQuota === 'function') {
           let probeTimer: NodeJS.Timeout | null = null;
           const probeTimeout = new Promise<null>((resolve) => {
@@ -4805,8 +5069,20 @@ export class UIController implements vscode.Disposable {
           claimedProfileIds: this.getClaimedProfileIds('codex')
         });
         if (!postElig.eligible) continue;
+        const postUnconfirmedReset = hasUnconfirmedExpiredReset(
+          'codex',
+          refreshed.cachedQuota,
+          Date.now(),
+          {
+            thresholdPct,
+            plan: refreshed.planOverride || refreshed.cachedQuota?.plan || null
+          }
+        );
         const postHealth = checkHealth(refreshed);
-        if (postHealth === 'healthy' || (postHealth === 'unknown' && cachedHealth === 'healthy')) {
+        if (
+          (postHealth === 'healthy' && !postUnconfirmedReset) ||
+          (postHealth === 'unknown' && cachedHealth === 'healthy' && !unconfirmedReset)
+        ) {
           selectedTarget = refreshed;
           break;
         }
@@ -5411,6 +5687,7 @@ export class UIController implements vscode.Disposable {
       }
       this.externalAgySyncSeq++;
       delete this.lastObservedFailoverPools.antigravity;
+      this.lastBurnedAntigravityPool = null;
       if (this.pendingAntigravityDrain) {
         this.clearPendingAntigravityDrain(false);
       }
@@ -5475,6 +5752,7 @@ export class UIController implements vscode.Disposable {
     const resolveLocalFn = (this.quotaService as any).resolveLocalWindowDaemonAsync;
     if (typeof resolveLocalFn !== 'function') {
       delete this.lastObservedFailoverPools.antigravity;
+      this.lastBurnedAntigravityPool = null;
       if (this.pendingAntigravityDrain) {
         this.clearPendingAntigravityDrain(false);
       }
@@ -5487,6 +5765,7 @@ export class UIController implements vscode.Disposable {
     }
     if (!localDaemon) {
       delete this.lastObservedFailoverPools.antigravity;
+      this.lastBurnedAntigravityPool = null;
       if (this.pendingAntigravityDrain) {
         this.clearPendingAntigravityDrain(false);
       }
@@ -5517,6 +5796,7 @@ export class UIController implements vscode.Disposable {
     // Confirmed external identity change (or auth-gate recovery): now safe to drop stale local
     // drain / Autopilot baseline from the previous account without breaking 1h OAuth refreshes.
     delete this.lastObservedFailoverPools.antigravity;
+    this.lastBurnedAntigravityPool = null;
     if (this.pendingAntigravityDrain) {
       this.clearPendingAntigravityDrain(false);
     }
@@ -6107,9 +6387,11 @@ export class UIController implements vscode.Disposable {
         // reloads (cleared if post-MCP opens first so it never double-fires) and assert again
         // after MCP reload / ~3s settle for slower iframe reloads.
         earlyOpen = setTimeout(() => {
+          if (earlyOpen) this.hijackOpenTimers.delete(earlyOpen);
           earlyOpen = null;
           openTargetConversation();
         }, 450);
+        this.hijackOpenTimers.add(earlyOpen);
         (earlyOpen as any)?.unref?.();
       }
 
@@ -6121,7 +6403,10 @@ export class UIController implements vscode.Disposable {
                 .catch(() => 0)
             : 0;
         if (!isRecoveryValid()) {
-          if (earlyOpen) clearTimeout(earlyOpen);
+          if (earlyOpen) {
+            clearTimeout(earlyOpen);
+            this.hijackOpenTimers.delete(earlyOpen);
+          }
           return;
         }
         await this.quotaService.waitForMcpServersReady?.(
@@ -6130,11 +6415,15 @@ export class UIController implements vscode.Disposable {
           preMcpCount
         );
         if (!isRecoveryValid()) {
-          if (earlyOpen) clearTimeout(earlyOpen);
+          if (earlyOpen) {
+            clearTimeout(earlyOpen);
+            this.hijackOpenTimers.delete(earlyOpen);
+          }
           return;
         }
         if (earlyOpen) {
           clearTimeout(earlyOpen);
+          this.hijackOpenTimers.delete(earlyOpen);
           earlyOpen = null;
         }
         openTargetConversation();
@@ -6155,7 +6444,11 @@ export class UIController implements vscode.Disposable {
           4500
         );
       } else if (restoreCascadeId) {
-        const settleOpen = setTimeout(openTargetConversation, 3000);
+        const settleOpen = setTimeout(() => {
+          this.hijackOpenTimers.delete(settleOpen);
+          openTargetConversation();
+        }, 3000);
+        this.hijackOpenTimers.add(settleOpen);
         (settleOpen as any)?.unref?.();
       }
       const stoppedBgCount = params.stoppedFiniteBgTaskCount || 0;
@@ -7237,9 +7530,24 @@ export class UIController implements vscode.Disposable {
         const cachedHealth = checkHealth(candidate);
         const updatedAt = candidate.cachedQuota?.updatedAt || 0;
         const isStaleSnapshot = updatedAt <= 0 || now - updatedAt > 90_000;
-        if (cachedHealth === 'depleted' && !isStaleSnapshot && !elig.sharedCliWarning) continue;
+        const unconfirmedReset = hasUnconfirmedExpiredReset(
+          'antigravity',
+          candidate.cachedQuota,
+          now,
+          {
+            thresholdPct,
+            triggeredPoolKey: drain.triggeredPoolKey ?? null,
+            plan: candidate.planOverride || candidate.cachedQuota?.plan || null
+          }
+        );
+        if (cachedHealth === 'depleted' && !isStaleSnapshot && !unconfirmedReset && !elig.sharedCliWarning) {
+          continue;
+        }
         const needsProbe =
-          cachedHealth === 'unknown' || isStaleSnapshot || Boolean(elig.sharedCliWarning);
+          cachedHealth === 'unknown' ||
+          isStaleSnapshot ||
+          unconfirmedReset ||
+          Boolean(elig.sharedCliWarning);
         if (!needsProbe && cachedHealth === 'healthy') {
           selectedTarget = candidate;
           break;
@@ -7273,8 +7581,21 @@ export class UIController implements vscode.Disposable {
           claimedProfileIds: this.getClaimedProfileIds('antigravity')
         });
         if (!postElig.eligible) continue;
+        const postUnconfirmedReset = hasUnconfirmedExpiredReset(
+          'antigravity',
+          refreshed.cachedQuota,
+          Date.now(),
+          {
+            thresholdPct,
+            triggeredPoolKey: drain.triggeredPoolKey ?? null,
+            plan: refreshed.planOverride || refreshed.cachedQuota?.plan || null
+          }
+        );
         const postHealth = checkHealth(refreshed);
-        if (postHealth === 'healthy' || (postHealth === 'unknown' && cachedHealth === 'healthy')) {
+        if (
+          (postHealth === 'healthy' && !postUnconfirmedReset) ||
+          (postHealth === 'unknown' && cachedHealth === 'healthy' && !unconfirmedReset)
+        ) {
           selectedTarget = refreshed;
           break;
         }
@@ -7896,6 +8217,7 @@ export class UIController implements vscode.Disposable {
         this.suppressUnsavedPromptUntil = 0;
         this.onCredentialsMutated?.();
         this.shortenExternalWatcherMute?.(250);
+        delete this.lastObservedFailoverPools.codex;
         await this.update(true);
         this.startAwaitingLoginWatch('codex', targetMeta.email);
         await vscode.commands
@@ -9170,7 +9492,10 @@ export class UIController implements vscode.Disposable {
       if (!name) return;
 
       try {
-        const cachedMetric = this.codexQuotaService.getCachedMetric();
+        const cachedMetric =
+          typeof (this.codexQuotaService as any).getCachedMetricForIdentity === 'function'
+            ? (this.codexQuotaService as any).getCachedMetricForIdentity(live)
+            : this.codexQuotaService.getCachedMetric();
         const activeHealth = (this.codexQuotaService as any).getActiveAuthHealth?.(live);
         const meta = this.codexVault.saveCurrentAsProfile(
           name.trim(),
@@ -9293,16 +9618,14 @@ export class UIController implements vscode.Disposable {
       }
       this.quotaService.invalidate();
       await this.update(true);
-      if (this.selectedProvider === 'antigravity') {
-        this.quotaService
-          .getQuotaSummary(true)
-          .then(() => {
-            if (!this.disposed) {
-              this.scheduleUpdate(40, true);
-            }
-          })
-          .catch(() => {});
-      }
+      this.quotaService
+        .getQuotaSummary(true)
+        .then(() => {
+          if (!this.disposed) {
+            this.scheduleUpdate(40, true);
+          }
+        })
+        .catch(() => {});
       vscode.window.setStatusBarMessage(
         `$(check) Saved profile "${meta.name}" (${meta.email})`,
         4000
@@ -9350,7 +9673,10 @@ export class UIController implements vscode.Disposable {
           this.pendingReauthTarget = null;
         }
 
-        const cachedMetric = this.codexQuotaService.getCachedMetric();
+        const cachedMetric =
+          typeof (this.codexQuotaService as any).getCachedMetricForIdentity === 'function'
+            ? (this.codexQuotaService as any).getCachedMetricForIdentity(liveBefore)
+            : this.codexQuotaService.getCachedMetric();
         this.cliCodexProfileId = null;
         this.vault.setActiveCodexProfileId(null);
         this.codexQuotaService.markLoggingOut();
@@ -9371,6 +9697,7 @@ export class UIController implements vscode.Disposable {
         this.suppressUnsavedPromptUntil = 0;
         this.onCredentialsMutated?.();
         this.shortenExternalWatcherMute?.(250);
+        delete this.lastObservedFailoverPools.codex;
         await this.update(true);
         this.startAwaitingLoginWatch('codex', liveBefore.email);
         await vscode.commands
@@ -9514,6 +9841,8 @@ export class UIController implements vscode.Disposable {
       };
 
       this.cliAntigravityProfileId = null;
+      delete this.lastObservedFailoverPools.antigravity;
+      this.lastBurnedAntigravityPool = null;
       (this.quotaService as any).markLoggingOut?.(prevEmail, 4000);
       const { backedUpProfile, wasExisting } =
         await this.vault.prepareNewLoginAsync({ liveMetric, sessionHint });
@@ -9544,6 +9873,9 @@ export class UIController implements vscode.Disposable {
 
       this.quotaService.invalidate();
 
+      const agyRuntimePresent =
+        (vscode.env?.appName || '').toLowerCase().includes('antigravity') ||
+        Boolean(PROVIDER_RUNTIME_REGISTRY.antigravity?.isRunningOrActive?.());
       let headsUpCopy: string;
       const hadPriorAgySessionOrProfiles = Boolean(
         prevEmail ||
@@ -9555,11 +9887,13 @@ export class UIController implements vscode.Disposable {
       } else if (backedUpProfile && !wasExisting) {
         headsUpCopy = `Auto-saved "${backedUpProfile.name}" (${backedUpProfile.email}) to your vault so nothing is lost. Sign in with your next account in the Antigravity sidebar.`;
       } else if (!hadPriorAgySessionOrProfiles) {
-        headsUpCopy =
-          'Ready to sign in. Sign in with your Google account in the Antigravity sidebar.';
+        headsUpCopy = agyRuntimePresent
+          ? 'Ready to sign in. Sign in with your Google account in the Antigravity sidebar.'
+          : 'Ready to sign in. Install or open Google Antigravity (or sign in via "agy") to connect your Google account.';
       } else {
-        headsUpCopy =
-          'Session cleared. Sign in with your Google account in the Antigravity sidebar.';
+        headsUpCopy = agyRuntimePresent
+          ? 'Session cleared. Sign in with your Google account in the Antigravity sidebar.'
+          : 'Session cleared. Open Google Antigravity (or run "agy") to sign in with your Google account.';
       }
 
       vscode.window.setStatusBarMessage(
@@ -10685,6 +11019,24 @@ export class UIController implements vscode.Disposable {
           ? 'Antigravity vault'
           : 'Codex vault';
 
+    const agyProfilesInit = refreshAgy ? this.vault.listProfiles() : [];
+    const codexProfilesInit = refreshCodex ? this.codexVault.listProfiles() : [];
+    const agyLiveInit = refreshAgy ? await this.vault.getLiveSessionInfoAsync() : null;
+    const codexLiveInit = refreshCodex ? this.codexVault.getLiveSessionInfo(true) : null;
+    const hasAnyTarget =
+      agyProfilesInit.length > 0 ||
+      codexProfilesInit.length > 0 ||
+      Boolean(agyLiveInit?.email || agyLiveInit?.hasOAuthCreds) ||
+      Boolean(codexLiveInit?.email || codexLiveInit?.accountId || codexLiveInit?.hasOAuthCreds);
+    if (!hasAnyTarget) {
+      await this.update(true);
+      vscode.window.setStatusBarMessage(
+        '$(info) No saved or active accounts to refresh.',
+        3500
+      );
+      return;
+    }
+
     vscode.window.setStatusBarMessage(
       `$(sync~spin) Refreshing limits across ${scopeLabel}...`,
       2500
@@ -10693,8 +11045,8 @@ export class UIController implements vscode.Disposable {
     const tasks: Array<Promise<unknown>> = [];
     if (refreshAgy) {
       this.quotaService.invalidate();
-      const agyProfiles = this.vault.listProfiles();
-      const agyLive = await this.vault.getLiveSessionInfoAsync();
+      const agyProfiles = agyProfilesInit;
+      const agyLive = agyLiveInit!;
       const agyState = this.vault.getState();
       const agyActiveRefresh = async () => {
         const summary = await this.quotaService.getQuotaSummary(true);
@@ -11041,9 +11393,10 @@ export class UIController implements vscode.Disposable {
     }
     const current = this.getFailoverRailSafe(provider);
     if (!current.queue.includes(profileId)) return false;
+    const nextQueue = current.queue.filter((id) => id !== profileId);
     this.setFailoverRailSafe(provider, {
-      enabled: current.enabled,
-      queue: current.queue.filter((id) => id !== profileId)
+      enabled: nextQueue.length > 0 ? current.enabled : false,
+      queue: nextQueue
     });
     return true;
   }
@@ -11061,6 +11414,10 @@ export class UIController implements vscode.Disposable {
     // and clear pool deltas so outgoing readings cannot bleed into the incoming profile baseline.
     this.pruneProfileFromFailoverRailSafe(provider, profileId);
     delete this.lastObservedFailoverPools[provider];
+    if (provider === 'antigravity') {
+      this.lastBurnedAntigravityPool = null;
+      (this.quotaService as any).ensureStateStreamConnected?.();
+    }
   }
 
   private resolveFailoverContext(provider: ActiveProviderId): {
@@ -11091,11 +11448,12 @@ export class UIController implements vscode.Disposable {
       );
       const activeAuthMode = activeProfile?.authMode || live?.authMode || null;
       const activePlan =
-        activeProfile?.planOverride ||
-        cachedMetric?.plan ||
-        activeProfile?.cachedQuota?.plan ||
-        live?.planTier ||
-        (activeAuthMode === 'apikey' ? 'API_KEY' : null);
+        pickKnownPlan(
+          activeProfile?.planOverride,
+          cachedMetric?.plan,
+          activeProfile?.cachedQuota?.plan,
+          live?.planTier
+        ) || (activeAuthMode === 'apikey' ? 'API_KEY' : null);
       const activeEmail = activeProfile?.email || live?.email || null;
       const identityKey =
         activeProfile?.id ||
@@ -11135,11 +11493,11 @@ export class UIController implements vscode.Disposable {
       summaryMatches ? cachedSummary?.authStatus : undefined,
       authHealth?.authStatus
     );
-    const activePlan =
-      activeProfile?.planOverride ||
-      (summaryMatches ? cachedSummary?.planTier : null) ||
-      activeProfile?.cachedQuota?.plan ||
-      null;
+    const activePlan = pickKnownPlan(
+      activeProfile?.planOverride,
+      summaryMatches ? cachedSummary?.planTier : null,
+      activeProfile?.cachedQuota?.plan
+    );
     const identityKey =
       activeProfile?.id || (activeEmail || '').trim().toLowerCase();
     return {
@@ -11253,6 +11611,47 @@ export class UIController implements vscode.Disposable {
       return;
     }
 
+    const prevCachedPool =
+      provider === 'antigravity'
+        ? this.quotaService.getCachedSummary?.()?.activeModelPool ?? null
+        : null;
+    if (
+      provider === 'antigravity' &&
+      typeof (this.quotaService as any).refreshActiveModelPoolFast === 'function'
+    ) {
+      await (this.quotaService as any).refreshActiveModelPoolFast(200).catch(() => null);
+    }
+    const postCachedPool =
+      provider === 'antigravity'
+        ? this.quotaService.getCachedSummary?.()?.activeModelPool ?? null
+        : null;
+    const activeModelPool =
+      provider === 'antigravity'
+        ? this.resolveActiveAntigravityModelPool(
+            null,
+            ctx.activeEmail,
+            ctx.identityKey,
+            ctx.activePlan
+          )
+        : null;
+    const readiness = assessStandbyFailoverReadiness({
+      provider,
+      candidate,
+      thresholdPct: this.getFailoverThresholdPct(),
+      activeModelPool,
+      normalizeCodexMetric:
+        provider === 'codex'
+          ? (cm, am) => codexMetricForDisplay(healExpiredCodexMetric(cm), am)
+          : undefined
+    });
+    if (!readiness.hasHeadroomNow) {
+      if (provider === 'antigravity' && postCachedPool !== prevCachedPool) {
+        await this.update(true);
+      }
+      vscode.window.showInformationMessage(readiness.detail);
+      return;
+    }
+
     const nextQueue = [...sanitizedQueue, profileId];
     // Auto-arm on first successor added so setup stays 1-click.
     const nextEnabled = sanitizedQueue.length === 0 ? true : current.enabled;
@@ -11319,6 +11718,7 @@ export class UIController implements vscode.Disposable {
     options?: {
       forceTest?: boolean;
       forceTestMode?: 'cutoff' | 'drain';
+      forceTestPoolKey?: AntigravityModelPool | null;
       forceDepletedTrigger?: FailoverDepletionTrigger;
       usageLimitThreadId?: string;
       isGoalUsageLimited?: boolean;
@@ -11421,6 +11821,41 @@ export class UIController implements vscode.Disposable {
       if (ctx.identityKey && Object.keys(snapshot.pools).length > 0) {
         const prevEntry = this.lastObservedFailoverPools[provider];
         if (prevEntry && prevEntry.identityKey === ctx.identityKey) {
+          if (provider === 'antigravity') {
+            const dropG =
+              typeof prevEntry.pools.gemini === 'number' &&
+              typeof snapshot.pools.gemini === 'number'
+                ? prevEntry.pools.gemini - snapshot.pools.gemini
+                : 0;
+            const dropC =
+              typeof prevEntry.pools.claude === 'number' &&
+              typeof snapshot.pools.claude === 'number'
+                ? prevEntry.pools.claude - snapshot.pools.claude
+                : 0;
+            if (dropG > 0 || dropC > 0) {
+              const burnedPool: AntigravityModelPool =
+                dropC > dropG
+                  ? 'claude'
+                  : dropG > dropC
+                    ? 'gemini'
+                    : (snapshot.pools.claude ?? 100) < (snapshot.pools.gemini ?? 100)
+                      ? 'claude'
+                      : 'gemini';
+              const prevBurn = this.lastBurnedAntigravityPool;
+              const burnChanged =
+                !prevBurn ||
+                prevBurn.identityKey !== ctx.identityKey ||
+                prevBurn.pool !== burnedPool;
+              this.lastBurnedAntigravityPool = {
+                identityKey: ctx.identityKey,
+                pool: burnedPool,
+                at: options?.now ?? Date.now()
+              };
+              if (burnChanged && liveSummary?.activeModelPool === undefined && !this.disposed) {
+                this.scheduleUpdate(60, true);
+              }
+            }
+          }
           trigger = detectFailoverDepletionTrigger({
             thresholdPct,
             previousPools: prevEntry.pools,
@@ -11543,6 +11978,8 @@ export class UIController implements vscode.Disposable {
       }
 
       const claimedIds = this.getClaimedProfileIds(provider);
+      const effectivePoolKey =
+        trigger?.poolKey ?? (options?.forceTest ? (options.forceTestPoolKey ?? null) : null);
       let selectedTarget: ProfileMetadata | null = null;
 
       for (const candId of sanitizedQueue) {
@@ -11568,7 +12005,7 @@ export class UIController implements vscode.Disposable {
             provider,
             candidate: prof,
             thresholdPct,
-            triggeredPoolKey: trigger?.poolKey ?? null,
+            triggeredPoolKey: effectivePoolKey,
             metricOverride:
               provider === 'antigravity'
                 ? healExpiredAntigravityMetric(
@@ -11583,17 +12020,38 @@ export class UIController implements vscode.Disposable {
         const cachedHealth = checkHealth(candidate);
         const updatedAt = candidate.cachedQuota?.updatedAt || 0;
         const isStaleSnapshot = updatedAt <= 0 || now - updatedAt > 90_000;
+        const unconfirmedReset = hasUnconfirmedExpiredReset(provider, candidate.cachedQuota, now, {
+          thresholdPct,
+          triggeredPoolKey: effectivePoolKey,
+          plan: candidate.planOverride || candidate.cachedQuota?.plan || null
+        });
 
-        if (cachedHealth === 'depleted' && !isStaleSnapshot && !elig.sharedCliWarning) {
+        if (
+          cachedHealth === 'depleted' &&
+          !isStaleSnapshot &&
+          !unconfirmedReset &&
+          !elig.sharedCliWarning
+        ) {
           continue;
         }
 
         const needsPreFlightProbe =
-          cachedHealth === 'unknown' || isStaleSnapshot || Boolean(elig.sharedCliWarning);
+          cachedHealth === 'unknown' ||
+          isStaleSnapshot ||
+          unconfirmedReset ||
+          Boolean(elig.sharedCliWarning);
 
         if (!needsPreFlightProbe && cachedHealth === 'healthy') {
           selectedTarget = candidate;
           break;
+        }
+
+        const probeKey = `${provider}:${candidate.id}`;
+        if (
+          !options?.forceTest &&
+          now - (this.lastFailedFailoverProbeAt.get(probeKey) || 0) < 30_000
+        ) {
+          continue;
         }
 
         let probeTimer: NodeJS.Timeout | null = null;
@@ -11605,7 +12063,7 @@ export class UIController implements vscode.Disposable {
           provider === 'codex'
             ? typeof this.codexQuotaService.refreshProfileQuota === 'function'
               ? this.codexQuotaService
-                  .refreshProfileQuota(candidate.id, this.codexVault, false)
+                  .refreshProfileQuota(candidate.id, this.codexVault, false, true)
                   .catch(() => null)
               : Promise.resolve(null)
             : typeof this.quotaService.refreshInactiveProfile === 'function'
@@ -11639,23 +12097,45 @@ export class UIController implements vscode.Disposable {
           candidate: refreshed,
           claimedProfileIds: this.getClaimedProfileIds(provider)
         });
-        if (!postElig.eligible) continue;
+        if (!postElig.eligible) {
+          if (!options?.forceTest) this.lastFailedFailoverProbeAt.set(probeKey, now);
+          continue;
+        }
 
+        const postUnconfirmedReset = hasUnconfirmedExpiredReset(
+          provider,
+          refreshed.cachedQuota,
+          Date.now(),
+          {
+            thresholdPct,
+            triggeredPoolKey: effectivePoolKey,
+            plan: refreshed.planOverride || refreshed.cachedQuota?.plan || null
+          }
+        );
         const postHealth = checkHealth(refreshed);
-        if (postHealth === 'healthy') {
+        if (postHealth === 'healthy' && !postUnconfirmedReset) {
+          this.lastFailedFailoverProbeAt.delete(probeKey);
           selectedTarget = refreshed;
           break;
         }
-        if (postHealth === 'unknown' && cachedHealth === 'healthy') {
-          // Offline / timeout fallback: trust previously healthy cache rather than stranding the turn.
+        if (postHealth === 'unknown' && cachedHealth === 'healthy' && !unconfirmedReset) {
+          this.lastFailedFailoverProbeAt.delete(probeKey);
+          // Offline / timeout fallback: trust previously confirmed healthy cache rather than stranding the turn.
           selectedTarget = refreshed;
           break;
+        }
+        if (!options?.forceTest) {
+          this.lastFailedFailoverProbeAt.set(probeKey, now);
         }
       }
 
       if (!selectedTarget) {
-        if (!options?.forceTest && trigger) {
-          this.lastAutoFailoverAt[provider] = now;
+        if (
+          !options?.forceTest &&
+          trigger &&
+          now - this.lastNoSuccessorWarnAt[provider] >= FAILOVER_COOLDOWN_MS
+        ) {
+          this.lastNoSuccessorWarnAt[provider] = now;
           const providerTitle = provider === 'codex' ? 'Codex' : 'Antigravity';
           vscode.window.showWarningMessage(
             `Charlier · Autopilot could not switch ${providerTitle} (${trigger.poolLabel} at ${trigger.currPct}%): no eligible healthy successor left on the Relay Rail.`
@@ -11864,7 +12344,7 @@ export class UIController implements vscode.Disposable {
                 targetProfileName: selectedTarget.name,
                 isAutoFailover: true,
                 autoFailoverReason: autoReason,
-                triggeredPoolKey: trigger?.poolKey ?? null,
+                triggeredPoolKey: effectivePoolKey,
                 isTestCut: Boolean(options?.forceTest),
                 origin: 'autopilot'
               },
@@ -12054,6 +12534,87 @@ export class UIController implements vscode.Disposable {
       return;
     }
 
+    // Fail fast before popping the mid-turn Cutoff vs Drain picker if every queued standby is
+    // currently ineligible (`SKIP` / `PAUSED · CLI`) or freshly confirmed depleted (`<= floor`).
+    if (provider === 'antigravity') {
+      if (
+        !this.quotaService.getCachedSummary?.() &&
+        typeof this.quotaService.getQuotaSummary === 'function'
+      ) {
+        let coldTimer: NodeJS.Timeout | null = null;
+        try {
+          await Promise.race([
+            this.quotaService.getQuotaSummary(false).catch(() => null),
+            new Promise<null>((resolve) => {
+              coldTimer = setTimeout(() => resolve(null), 600);
+              (coldTimer as any)?.unref?.();
+            })
+          ]);
+        } finally {
+          if (coldTimer) {
+            clearTimeout(coldTimer);
+            coldTimer = null;
+          }
+        }
+      }
+      if (typeof (this.quotaService as any).refreshActiveModelPoolFast === 'function') {
+        await (this.quotaService as any).refreshActiveModelPoolFast(200).catch(() => null);
+      }
+    }
+    const testNow = Date.now();
+    const testThresholdPct = this.getFailoverThresholdPct();
+    const testClaimedIds = this.getClaimedProfileIds(provider);
+    const testActiveModelPool =
+      provider === 'antigravity'
+        ? this.resolveActiveAntigravityModelPool(
+            null,
+            ctx.activeEmail,
+            ctx.identityKey,
+            ctx.activePlan
+          )
+        : null;
+    const hasViableTestCandidate = queue.some((candId) => {
+      const candidate = ctx.profiles.find((p) => p.id === candId);
+      if (!candidate) return false;
+      const elig = isProfileEligibleForFailoverRail({
+        provider,
+        activeProfile: ctx.activeProfile,
+        activePlan: ctx.activePlan,
+        activeAuthMode: ctx.activeAuthMode,
+        candidate,
+        claimedProfileIds: testClaimedIds
+      });
+      if (!elig.eligible) return false;
+      const readiness = assessStandbyFailoverReadiness({
+        provider,
+        candidate,
+        thresholdPct: testThresholdPct,
+        activeModelPool: testActiveModelPool,
+        now: testNow,
+        normalizeCodexMetric:
+          provider === 'codex'
+            ? (cm, am) => codexMetricForDisplay(healExpiredCodexMetric(cm), am)
+            : undefined
+      });
+      if (readiness.hasHeadroomNow || readiness.state === 'unknown' || elig.sharedCliWarning) {
+        return true;
+      }
+      const updatedAt = candidate.cachedQuota?.updatedAt || 0;
+      const isStale = updatedAt <= 0 || testNow - updatedAt > 90_000;
+      const unconfirmedReset = hasUnconfirmedExpiredReset(provider, candidate.cachedQuota, testNow, {
+        thresholdPct: testThresholdPct,
+        triggeredPoolKey: testActiveModelPool,
+        plan: candidate.planOverride || candidate.cachedQuota?.plan || null
+      });
+      return isStale || unconfirmedReset;
+    });
+    if (!hasViableTestCandidate) {
+      vscode.window.showWarningMessage(
+        `Charlier: Autopilot Relay test skipped for ${providerTitle} (no eligible healthy standby found on the Relay Rail).`
+      );
+      return;
+    }
+
     let forceTestMode: 'cutoff' | 'drain' | undefined;
     let hasActiveMidTurn = false;
     if (provider === 'codex') {
@@ -12105,7 +12666,11 @@ export class UIController implements vscode.Disposable {
       forceTestMode = picked.mode;
     }
 
-    const res = await this.evaluateAutoFailover(provider, { forceTest: true, forceTestMode });
+    const res = await this.evaluateAutoFailover(provider, {
+      forceTest: true,
+      forceTestMode,
+      forceTestPoolKey: testActiveModelPool
+    });
     if (!res.switchedToId) {
       const detail =
         res.skippedReason === 'no-healthy-successor'
@@ -12186,6 +12751,9 @@ export class UIController implements vscode.Disposable {
     this.clearLiveCutCue();
     this.stopAwaitingLoginWatch();
     this.stopAutoRefreshLoop();
+    try {
+      (this.quotaService as any).dispose?.();
+    } catch {}
     for (const key of Object.keys(this.activityRefreshTimers) as ActiveProviderId[]) {
       const t = this.activityRefreshTimers[key];
       if (t) clearTimeout(t);
@@ -12211,6 +12779,10 @@ export class UIController implements vscode.Disposable {
       clearTimeout(timer);
     }
     this.cutSignalCleanupTimers.clear();
+    for (const timer of this.hijackOpenTimers) {
+      clearTimeout(timer);
+    }
+    this.hijackOpenTimers.clear();
     this.claimedTerminals.clear();
     this.launchedCliTerminals.clear();
     this.statusBarItem.dispose();

@@ -7,6 +7,7 @@ import { execFile, spawn } from 'child_process';
 import {
   getActiveCodexAuthPath,
   getActiveCodexConfigPath,
+  getCharlierDir,
   getCodexHomeDir,
   getCodexProfilesDir,
   getStateFilePath
@@ -17,6 +18,7 @@ import {
   syncCodexCliHomeToVault
 } from './cli-isolation';
 import { KeyringManager, hasLinuxDbusSession } from './keyring';
+import { isPidAliveCrossOs } from './vault';
 import {
   ActiveProviderId,
   AuthHealthStatus,
@@ -31,16 +33,20 @@ import {
 } from './types';
 import { formatTimeAgo, renderCompactBar } from './quota';
 import {
+  assessStandbyFailoverReadiness,
   BestStandbyRecommendation,
   codexMetricForDisplay,
   escapeHoverLinkTitle,
+  FAILOVER_DEFAULT_THRESHOLD_PCT,
   formatPlanBadgeLabel,
   getHoverPalette,
   getHoverProviderIconHtml,
   isCodexAppServerProcess,
   isProfileEligibleForFailoverRail,
   percentFromText,
+  pickKnownPlan,
   remainingFromUsedPercent,
+  renderFailoverHoverPill,
   renderHoverGaugeCell,
   renderHoverPct,
   renderHoverPill,
@@ -120,7 +126,9 @@ export function isTerminalCodexError(statusCode?: number, code?: string, message
     c === 'token_revoked' ||
     c === 'token_invalidated' ||
     c === 'invalid_grant' ||
+    c === 'invalid_client' ||
     c === 'refresh_token_reused' ||
+    c === 'refresh_token_expired' ||
     c === 'account_deactivated' ||
     c === 'workspace_deactivated' ||
     c === 'deactivated_workspace' ||
@@ -138,7 +146,7 @@ export function isTerminalCodexError(statusCode?: number, code?: string, message
     m.includes('account has been deactivated') ||
     m.includes('workspace has been deactivated') ||
     m.includes('account suspended') ||
-    (m.includes('refresh token') && m.includes('invalid'))
+    (m.includes('refresh token') && (m.includes('invalid') || m.includes('expired')))
   ) {
     return true;
   }
@@ -155,7 +163,6 @@ export function classifyCodexAuthFailure(
   const refreshMsg = (refreshErr?.detailMessage || refreshErr?.message) as string | undefined;
 
   if (
-    refreshStatus === 400 ||
     refreshStatus === 401 ||
     isTerminalCodexError(refreshStatus, refreshCode, refreshMsg)
   ) {
@@ -179,7 +186,12 @@ export function classifyCodexAuthFailure(
     };
   }
 
-  if (whamStatus === 403 && (whamCode || /deactivat|suspend|revok|ban|unauthori|forbidden|sign.?in/i.test(whamMsg || ''))) {
+  if (
+    whamStatus === 403 &&
+    /deactivat|suspend|revok|ban|sign.?in|account.*disabled|workspace.*disabled/i.test(
+      `${whamCode || ''} ${whamMsg || ''}`
+    )
+  ) {
     return {
       authStatus: 'revoked',
       code: whamCode || 'http_403',
@@ -298,6 +310,7 @@ export function normalizeCodexPlanTier(rawPlan: string | undefined | null, authM
     p === 'free' ||
     p === 'free_workspace' ||
     p === 'family_basic_free' ||
+    p === 'guest' ||
     p.endsWith('_free')
   ) {
     return 'FREE';
@@ -310,6 +323,8 @@ export function normalizeCodexPlanTier(rawPlan: string | undefined | null, authM
     p === 'edu_plus' ||
     p === 'sci_plus' ||
     p === 'family_plus' ||
+    p === 'family_basic' ||
+    p === 'family_premium' ||
     p.startsWith('plus_') ||
     p.endsWith('_plus')
   ) {
@@ -362,6 +377,7 @@ export function normalizeCodexPlanTier(rawPlan: string | undefined | null, authM
   if (
     p === 'enterprise' ||
     p === 'hc' ||
+    p === 'hc26' ||
     p === 'hc_consumption' ||
     p === 'ent26' ||
     p === 'finserv' ||
@@ -552,12 +568,21 @@ export function formatSecondsCountdown(seconds: number | undefined | null): stri
 export function healExpiredCodexMetric(metric: CachedQuotaMetric | undefined): CachedQuotaMetric | undefined {
   if (!metric) return undefined;
   const now = Date.now();
+  const existingPreHeal = (metric as any).__codexPreHeal as
+    | { pct5h: number | null; pct7d: number | null }
+    | undefined;
+  const preHeal = existingPreHeal ?? {
+    pct5h: percentFromText(metric.codex5h),
+    pct7d: percentFromText(metric.codex7d)
+  };
   const healed = { ...metric };
+  let didHealPrimary = Boolean(existingPreHeal);
 
   if (typeof healed.codex5hResetAtMs === 'number' && healed.codex5hResetAtMs > 0) {
     if (healed.codex5hResetAtMs <= now) {
       healed.codex5h = '100%';
       healed.codex5hReset = undefined;
+      didHealPrimary = true;
     } else if (percentFromText(healed.codex5h) === 100) {
       healed.codex5hReset = undefined;
     } else {
@@ -569,6 +594,7 @@ export function healExpiredCodexMetric(metric: CachedQuotaMetric | undefined): C
     if (healed.codex7dResetAtMs <= now) {
       healed.codex7d = '100%';
       healed.codex7dReset = undefined;
+      didHealPrimary = true;
     } else if (percentFromText(healed.codex7d) === 100) {
       healed.codex7dReset = undefined;
     } else {
@@ -592,6 +618,14 @@ export function healExpiredCodexMetric(metric: CachedQuotaMetric | undefined): C
   if (healed.codex5h) healed.gemini = healed.codex5h;
   if (healed.codex7d) healed.claudeGpt = healed.codex7d;
   if (healed.codexCodeReview) healed.argon = healed.codexCodeReview;
+
+  if (didHealPrimary) {
+    Object.defineProperty(healed, '__codexPreHeal', {
+      value: preHeal,
+      enumerable: false,
+      configurable: true
+    });
+  }
 
   return healed;
 }
@@ -1681,6 +1715,7 @@ export interface CodexActiveWorkSummary {
 export class CodexQuotaService {
   private cachedSummary: QuotaSummary | null = null;
   private cachedMetric: CachedQuotaMetric | null = null;
+  private cachedMetricAccountKey: string | null = null;
   private lastFetchTime = 0;
   private readonly CACHE_TTL_MS = 15000;
   private inFlightActiveFetch: Promise<{
@@ -1763,6 +1798,8 @@ export class CodexQuotaService {
   private capturedInitializeParams: Record<string, any> | null = null;
   private inFlightProfileRefresh = new Map<string, Promise<CachedQuotaMetric | null>>();
   private inFlightOAuthRefresh = new Map<string, Promise<DecodedCodexAuth | null>>();
+  private lastProfileRefreshAt = new Map<string, number>();
+  private whamBackoffUntil = 0;
   private activityListeners = new Set<(event: string) => void>();
   private rateLimitsUpdateListeners = new Set<(rateLimits: any) => void>();
   private processExitListeners = new Set<() => void>();
@@ -5150,6 +5187,30 @@ export class CodexQuotaService {
     return this.cachedMetric;
   }
 
+  public getCachedMetricForIdentity(
+    live?: { accountId?: string | null; email?: string | null; authMode?: string | null } | null
+  ): CachedQuotaMetric | null {
+    if (!this.cachedMetric) return null;
+    if (!live) return this.cachedMetric;
+    if (live.authMode === 'apikey') return null;
+    const liveKey = live.accountId || live.email?.toLowerCase() || '';
+    if (!liveKey) return null;
+    if (this.cachedMetricAccountKey && this.cachedMetricAccountKey !== liveKey) {
+      return null;
+    }
+    if (this.cachedSummary) {
+      const sumMatches = Boolean(
+        (live.accountId && this.cachedSummary.accountId === live.accountId) ||
+          (!live.accountId &&
+            !this.cachedSummary.accountId &&
+            live.email &&
+            this.cachedSummary.email?.toLowerCase() === live.email.toLowerCase())
+      );
+      if (!sumMatches) return null;
+    }
+    return this.cachedMetric;
+  }
+
   public isCacheFresh(): boolean {
     return this.lastFetchTime > 0 && Date.now() - this.lastFetchTime < this.CACHE_TTL_MS;
   }
@@ -5167,15 +5228,20 @@ export class CodexQuotaService {
     if (this.pendingExternalAuthSync) return false;
     const currentUpdatedAt = this.cachedMetric?.updatedAt || 0;
     if (metric.updatedAt <= currentUpdatedAt) return false;
-    if (this.cachedSummary && identity) {
-      const matches = Boolean(
-        (identity.accountId && this.cachedSummary.accountId === identity.accountId) ||
-          (identity.email &&
-            this.cachedSummary.email?.toLowerCase() === identity.email.toLowerCase())
-      );
+    const adoptedKey = identity?.accountId || identity?.email?.toLowerCase() || null;
+    if (this.cachedSummary) {
+      if (!identity || !adoptedKey) return false;
+      const matches =
+        identity.accountId && this.cachedSummary.accountId
+          ? identity.accountId === this.cachedSummary.accountId
+          : Boolean(
+              identity.email &&
+                this.cachedSummary.email?.toLowerCase() === identity.email.toLowerCase()
+            );
       if (!matches) return false;
     }
     this.cachedMetric = metric;
+    this.cachedMetricAccountKey = adoptedKey || '__unidentified__';
     this.lastFetchTime = Math.max(this.lastFetchTime, metric.updatedAt);
     if (this.cachedSummary) {
       this.cachedSummary = {
@@ -5331,6 +5397,7 @@ export class CodexQuotaService {
     this.activeAuthHealth = null;
     this.cachedSummary = null;
     this.cachedMetric = null;
+    this.cachedMetricAccountKey = null;
     this.lastFetchTime = 0;
   }
 
@@ -5811,6 +5878,9 @@ export class CodexQuotaService {
       if (typeof w?.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins)) {
         return Math.round(w.windowDurationMins);
       }
+      if (typeof w?.window_minutes === 'number' && Number.isFinite(w.window_minutes)) {
+        return Math.round(w.window_minutes);
+      }
       if (typeof w?.limit_window_seconds === 'number' && Number.isFinite(w.limit_window_seconds)) {
         return Math.round(w.limit_window_seconds / 60);
       }
@@ -5818,28 +5888,86 @@ export class CodexQuotaService {
     };
 
     const now = Date.now();
+    const accountKey = decoded.accountId || decoded.email?.toLowerCase() || '';
     const activeProfile = codexVault.findMatchingProfile({
       accountId: decoded.accountId,
       email: decoded.email
     });
-    const prev = this.cachedMetric || activeProfile?.cachedQuota || null;
+    const summaryKey =
+      this.cachedSummary?.accountId || this.cachedSummary?.email?.toLowerCase() || null;
+    const cachedKey = this.cachedMetricAccountKey || summaryKey;
+    const cachedMetricMatchesAccount = Boolean(
+      this.cachedMetric &&
+        (cachedKey === null
+          ? Boolean(accountKey)
+          : Boolean(accountKey && cachedKey === accountKey))
+    );
+    const prev = (cachedMetricMatchesAccount ? this.cachedMetric : null) || activeProfile?.cachedQuota || null;
     const planTier = normalizeCodexPlanTier(
       rateLimits.planType || rateLimits.plan_type || prev?.plan || decoded.planTier,
       decoded.authMode
     );
 
-    const primaryWinMins = primary ? toWindowMins(primary, 300) : undefined;
-    const secondaryWinMins = secondary ? toWindowMins(secondary, 10080) : undefined;
+    const hasSecondary = Boolean(
+      secondary &&
+        typeof secondary === 'object' &&
+        (secondaryRemPct !== null ||
+          typeof secondary.windowDurationMins === 'number' ||
+          typeof secondary.window_minutes === 'number' ||
+          typeof secondary.limit_window_seconds === 'number')
+    );
+    const explicitPrimaryWinMins = primary ? toWindowMins(primary, 0) : 0;
+    const primaryResetMsRaw = toResetMs(primary);
+    const prevSingleWeeklyMins =
+      !hasSecondary &&
+      secondaryRemPct === null &&
+      !prev?.codex5hWindowMins &&
+      typeof prev?.codex7dWindowMins === 'number' &&
+      prev.codex7dWindowMins >= 1440
+        ? prev.codex7dWindowMins
+        : undefined;
+    const inferredPrimaryWeekly = Boolean(
+      primaryRemPct !== null &&
+        !hasSecondary &&
+        explicitPrimaryWinMins === 0 &&
+        (prevSingleWeeklyMins !== undefined ||
+          (primaryResetMsRaw !== undefined && primaryResetMsRaw - now > 6 * 3600 * 1000) ||
+          (planTier === 'FREE' && primaryRemPct === 100 && primaryResetMsRaw === undefined))
+    );
+    const primaryWinMins = primary
+      ? explicitPrimaryWinMins > 0
+        ? explicitPrimaryWinMins
+        : prevSingleWeeklyMins !== undefined
+          ? prevSingleWeeklyMins
+          : inferredPrimaryWeekly
+            ? 10080
+            : prev?.codex5hWindowMins ?? (planTier === 'FREE' && !hasSecondary ? undefined : 300)
+      : undefined;
+    const secondaryWinMins = hasSecondary ? toWindowMins(secondary, 10080) : undefined;
     const isSingleWeeklyPrimary = Boolean(
       primaryRemPct !== null &&
         secondaryRemPct === null &&
-        !secondary &&
-        typeof primaryWinMins === 'number' &&
-        primaryWinMins >= 1440
+        !hasSecondary &&
+        (inferredPrimaryWeekly ||
+          (typeof primaryWinMins === 'number' && primaryWinMins >= 1440))
     );
 
-    const primaryResetAtMs = toResetMs(primary) ?? (isSingleWeeklyPrimary ? prev?.codex7dResetAtMs : prev?.codex5hResetAtMs);
-    const secondaryResetAtMs = toResetMs(secondary) ?? prev?.codex7dResetAtMs;
+    const prevPrimaryFutureMs =
+      prev && isSingleWeeklyPrimary
+        ? prev.codex7dResetAtMs && prev.codex7dResetAtMs > now
+          ? prev.codex7dResetAtMs
+          : undefined
+        : prev?.codex5hResetAtMs && prev.codex5hResetAtMs > now
+          ? prev.codex5hResetAtMs
+          : undefined;
+    const prevSecondaryFutureMs =
+      prev?.codex7dResetAtMs && prev.codex7dResetAtMs > now ? prev.codex7dResetAtMs : undefined;
+    const primaryResetAtMs =
+      primaryRemPct === 100
+        ? undefined
+        : primaryResetMsRaw ?? prevPrimaryFutureMs;
+    const secondaryResetAtMs =
+      secondaryRemPct === 100 ? undefined : toResetMs(secondary) ?? prevSecondaryFutureMs;
     const primaryResetStr =
       primaryRemPct !== null && primaryRemPct < 100 && primaryResetAtMs
         ? formatSecondsCountdown((primaryResetAtMs - now) / 1000)
@@ -5860,25 +5988,25 @@ export class CodexQuotaService {
       ? `${primaryRemPct}%`
       : secondaryRemPct !== null
         ? `${secondaryRemPct}%`
-        : planTier === 'FREE' && !secondary
+        : planTier === 'FREE' && !hasSecondary
           ? '--'
           : prev?.codex7d || '--';
     const next5hReset = isSingleWeeklyPrimary ? undefined : primaryResetStr || undefined;
     const next5hResetAtMs = isSingleWeeklyPrimary ? undefined : primaryResetAtMs;
-    const next5hWindowMins = isSingleWeeklyPrimary ? undefined : primaryWinMins ?? prev?.codex5hWindowMins ?? 300;
+    const next5hWindowMins = isSingleWeeklyPrimary ? undefined : primaryWinMins;
     const next7dReset = isSingleWeeklyPrimary
       ? primaryResetStr || undefined
-      : planTier === 'FREE' && !secondary && secondaryRemPct === null
+      : planTier === 'FREE' && !hasSecondary && secondaryRemPct === null
         ? undefined
         : secondaryResetStr || undefined;
     const next7dResetAtMs = isSingleWeeklyPrimary
       ? primaryResetAtMs
-      : planTier === 'FREE' && !secondary && secondaryRemPct === null
+      : planTier === 'FREE' && !hasSecondary && secondaryRemPct === null
         ? undefined
         : secondaryResetAtMs;
     const next7dWindowMins = isSingleWeeklyPrimary
       ? primaryWinMins
-      : planTier === 'FREE' && !secondary && secondaryRemPct === null
+      : planTier === 'FREE' && !hasSecondary && secondaryRemPct === null
         ? undefined
         : secondaryWinMins ?? prev?.codex7dWindowMins ?? 10080;
 
@@ -5929,8 +6057,8 @@ export class CodexQuotaService {
       delete metric.codexCreditsBalance;
     }
 
-    const accountKey = decoded.accountId || decoded.email?.toLowerCase() || '';
     this.cachedMetric = metric;
+    this.cachedMetricAccountKey = accountKey || '__unidentified__';
     if (planTier && planTier !== 'UNKNOWN') {
       this.lastSyncedPlanTier = planTier;
     }
@@ -5941,14 +6069,18 @@ export class CodexQuotaService {
       checkedAt: now
     };
     if (this.cachedSummary) {
-      this.cachedSummary = {
-        ...this.cachedSummary,
-        email: decoded.email || this.cachedSummary.email,
-        accountId: decoded.accountId || this.cachedSummary.accountId,
-        planTier,
-        tier: formatCodexTierLabel(planTier),
-        fetchedAt: now
-      };
+      if (summaryKey && accountKey && summaryKey === accountKey) {
+        this.cachedSummary = {
+          ...this.cachedSummary,
+          email: decoded.email || this.cachedSummary.email,
+          accountId: decoded.accountId || this.cachedSummary.accountId,
+          planTier,
+          tier: formatCodexTierLabel(planTier),
+          fetchedAt: now
+        };
+      } else {
+        this.cachedSummary = null;
+      }
     }
 
     if (activeProfile) {
@@ -7578,6 +7710,106 @@ export class CodexQuotaService {
     }
   }
 
+  private async acquireCodexRtrProcessLock(
+    lockKey: string,
+    maxWaitMs = 9500
+  ): Promise<{ lock: { lockPath: string; token: string } | null; timedOut: boolean }> {
+    const hash = crypto.createHash('sha256').update(lockKey, 'utf8').digest('hex').slice(0, 16);
+    const charlierDir = getCharlierDir();
+    try {
+      if (!fs.existsSync(charlierDir)) {
+        fs.mkdirSync(charlierDir, { recursive: true, mode: 0o700 });
+      }
+    } catch {
+      return { lock: null, timedOut: false };
+    }
+    const lockPath = path.join(charlierDir, `codex-rtr-${hash}.lock`);
+    const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+    const deadline = Date.now() + maxWaitMs;
+    const staleMs = 20_000;
+
+    while (Date.now() <= deadline) {
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(lockPath, 'wx', 0o600);
+        fs.writeSync(
+          fd,
+          JSON.stringify({ token, pid: process.pid, acquiredAt: Date.now() }),
+          0,
+          'utf8'
+        );
+        fs.closeSync(fd);
+        fd = null;
+        return { lock: { lockPath, token }, timedOut: false };
+      } catch (err: any) {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+        if (err?.code !== 'EEXIST') {
+          return { lock: null, timedOut: false };
+        }
+        try {
+          const st = fs.statSync(lockPath);
+          const raw = fs.readFileSync(lockPath, 'utf8').trim();
+          let existing: { token?: string; pid?: number; acquiredAt?: number } | null = null;
+          if (raw) {
+            try { existing = JSON.parse(raw); } catch { existing = null; }
+          }
+          const now = Date.now();
+          const mtimeAgeMs = now - st.mtimeMs;
+          const payloadAgeMs =
+            typeof existing?.acquiredAt === 'number' && Number.isFinite(existing.acquiredAt)
+              ? now - existing.acquiredAt
+              : mtimeAgeMs;
+          const deadForeignPid = Boolean(
+            existing &&
+              typeof existing.pid === 'number' &&
+              existing.pid !== process.pid &&
+              !isPidAliveCrossOs(existing.pid)
+          );
+          const unparseableStale = !existing && mtimeAgeMs > 2000;
+          if (payloadAgeMs > staleMs || deadForeignPid || unparseableStale) {
+            try {
+              const recheckSt = fs.statSync(lockPath);
+              const recheckRaw = fs.readFileSync(lockPath, 'utf8').trim();
+              let sameStaleLock = recheckSt.mtimeMs === st.mtimeMs;
+              if (existing?.token && recheckRaw) {
+                try {
+                  const recheckParsed = JSON.parse(recheckRaw);
+                  sameStaleLock = recheckParsed?.token === existing.token;
+                } catch {
+                  sameStaleLock = false;
+                }
+              }
+              if (sameStaleLock) {
+                fs.unlinkSync(lockPath);
+                continue;
+              }
+            } catch {}
+          }
+        } catch {
+          // Lock vanished between EEXIST and stat: retry immediately.
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    }
+    return { lock: null, timedOut: true };
+  }
+
+  private releaseCodexRtrProcessLock(
+    lock: { lockPath: string; token: string } | null
+  ): void {
+    if (!lock) return;
+    try {
+      const raw = fs.readFileSync(lock.lockPath, 'utf8').trim();
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.token === lock.token) {
+        fs.unlinkSync(lock.lockPath);
+      }
+    } catch {}
+  }
+
   private async executeCodexOAuthTokenRefresh(
     rawAuthJson: any,
     profileDir?: string,
@@ -7588,13 +7820,22 @@ export class CodexQuotaService {
       return null;
     }
 
-    // Before consuming a single-use RTR refresh token, check if codex app-server already
-    // rotated active auth (keyring-first when `cli_auth_credentials_store = "keyring"`, else disk)
-    // for this exact account.
-    if (isActiveOnDisk) {
-      try {
-        const targetDecoded = parseCodexAuthObject(rawAuthJson);
-        if (targetDecoded) {
+    const targetDecoded = parseCodexAuthObject(rawAuthJson);
+    const lockKey =
+      targetDecoded?.accountId ||
+      targetDecoded?.email?.toLowerCase() ||
+      profileDir ||
+      refreshToken;
+    const lockResult = await this.acquireCodexRtrProcessLock(lockKey, 9500);
+    const processLock = lockResult.lock;
+
+    try {
+      // Cross-process single-use RTR safety: after acquiring the cross-window lock, re-read both
+      // active auth and the vault profile auth.json so if a sibling IDE window or codex app-server
+      // already rotated this single-use refresh_token while we waited, we reuse the fresh token
+      // instead of triggering OpenAI refresh_token_reused session revocation.
+      if (isActiveOnDisk && targetDecoded) {
+        try {
           const liveNow = new CodexVault().readDecodedActiveAuth();
           const sameAccount = Boolean(
             liveNow &&
@@ -7606,175 +7847,197 @@ export class CodexQuotaService {
           if (
             sameAccount &&
             liveNow?.accessToken &&
-            liveNow.accessToken !== targetDecoded.accessToken
+            (liveNow.accessToken !== targetDecoded.accessToken ||
+              (liveNow.refreshToken && liveNow.refreshToken !== refreshToken))
           ) {
             return liveNow;
           }
-        }
-      } catch {}
-    }
-
-    const postBody = JSON.stringify({
-      client_id: CODEX_OAUTH_CLIENT_ID,
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken
-    });
-
-    const responseJson = await new Promise<any>((resolve, reject) => {
-      const url = new URL(CODEX_OAUTH_TOKEN_URL);
-      const req = https.request(
-        {
-          hostname: url.hostname,
-          port: 443,
-          path: url.pathname,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(postBody),
-            Accept: 'application/json'
-          },
-          timeout: 8000
-        },
-        res => {
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer) =>
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-          );
-          res.on('end', () => {
-            const data = Buffer.concat(chunks).toString('utf8');
-            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-              try {
-                resolve(JSON.parse(data));
-              } catch (e) {
-                reject(e);
-              }
-            } else {
-              const parsedErr = parseCodexErrorBody(data);
-              const err: any = new Error(
-                parsedErr.message || `OAuth token refresh returned HTTP ${res.statusCode}`
-              );
-              err.statusCode = res.statusCode;
-              err.code = parsedErr.code;
-              err.detailMessage = parsedErr.message;
-              err.isTerminalAuth =
-                res.statusCode === 400 ||
-                res.statusCode === 401 ||
-                isTerminalCodexError(res.statusCode, parsedErr.code, parsedErr.message);
-              reject(err);
+        } catch {}
+      }
+      if (profileDir && targetDecoded) {
+        try {
+          const vaultAuthPath = path.join(profileDir, 'auth.json');
+          if (fs.existsSync(vaultAuthPath)) {
+            const diskAuth = JSON.parse(fs.readFileSync(vaultAuthPath, 'utf8'));
+            const diskDecoded = parseCodexAuthObject(diskAuth);
+            if (
+              diskDecoded?.accessToken &&
+              (diskDecoded.accessToken !== targetDecoded.accessToken ||
+                (diskDecoded.refreshToken && diskDecoded.refreshToken !== refreshToken))
+            ) {
+              return diskDecoded;
             }
-          });
-        }
-      );
-      req.on('error', reject);
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('OAuth token refresh timed out'));
+          }
+        } catch {}
+      }
+      if (lockResult.timedOut) {
+        // Another window still holds the RTR lock after >9.5s and no rotated token appeared yet:
+        // fail transiently rather than firing a duplicate single-use refresh_token POST.
+        throw new Error('Codex OAuth refresh busy in sibling window');
+      }
+
+      const postBody = JSON.stringify({
+        client_id: CODEX_OAUTH_CLIENT_ID,
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken
       });
-      req.write(postBody);
-      req.end();
-    });
 
-    if (!responseJson || !responseJson.access_token) {
-      return null;
-    }
+      const responseJson = await new Promise<any>((resolve, reject) => {
+        const url = new URL(CODEX_OAUTH_TOKEN_URL);
+        const req = https.request(
+          {
+            hostname: url.hostname,
+            port: 443,
+            path: url.pathname,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(postBody),
+              Accept: 'application/json'
+            },
+            timeout: 8000
+          },
+          res => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) =>
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+            );
+            res.on('end', () => {
+              const data = Buffer.concat(chunks).toString('utf8');
+              if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                try {
+                  resolve(JSON.parse(data));
+                } catch (e) {
+                  reject(e);
+                }
+              } else {
+                const parsedErr = parseCodexErrorBody(data);
+                const err: any = new Error(
+                  parsedErr.message || `OAuth token refresh returned HTTP ${res.statusCode}`
+                );
+                err.statusCode = res.statusCode;
+                err.code = parsedErr.code;
+                err.detailMessage = parsedErr.message;
+                err.isTerminalAuth =
+                  res.statusCode === 401 ||
+                  isTerminalCodexError(res.statusCode, parsedErr.code, parsedErr.message);
+                reject(err);
+              }
+            });
+          }
+        );
+        req.on('error', reject);
+        req.on('timeout', () => {
+          req.destroy();
+          reject(new Error('OAuth token refresh timed out'));
+        });
+        req.write(postBody);
+        req.end();
+      });
 
-    const updatedAuth = {
-      ...rawAuthJson,
-      tokens: {
-        ...(rawAuthJson.tokens || {}),
-        access_token: responseJson.access_token,
-        refresh_token: responseJson.refresh_token || refreshToken,
-        id_token: responseJson.id_token || rawAuthJson.tokens?.id_token
-      },
-      last_refresh: new Date().toISOString()
-    };
-
-    const writeAtomic = (filePath: string, content: string) => {
-      const dir = path.dirname(filePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!responseJson || !responseJson.access_token) {
+        return null;
       }
-      const unique = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-      const tmp = `${filePath}.${unique}.tmp`;
-      fs.writeFileSync(tmp, content, { mode: 0o600 });
-      const retryable = new Set(['EBUSY', 'EPERM', 'EACCES']);
-      const retryDelays = [10, 25, 50];
-      try {
-        let renamed = false;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          try {
-            fs.renameSync(tmp, filePath);
-            renamed = true;
-            break;
-          } catch (err: any) {
-            if (!retryable.has(err?.code) || attempt === 3) {
-              if (!retryable.has(err?.code)) throw err;
+
+      const updatedAuth = {
+        ...rawAuthJson,
+        tokens: {
+          ...(rawAuthJson.tokens || {}),
+          access_token: responseJson.access_token,
+          refresh_token: responseJson.refresh_token || refreshToken,
+          id_token: responseJson.id_token || rawAuthJson.tokens?.id_token
+        },
+        last_refresh: new Date().toISOString()
+      };
+
+      const writeAtomic = (filePath: string, content: string) => {
+        const dir = path.dirname(filePath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        }
+        const unique = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+        const tmp = `${filePath}.${unique}.tmp`;
+        fs.writeFileSync(tmp, content, { mode: 0o600 });
+        const retryable = new Set(['EBUSY', 'EPERM', 'EACCES']);
+        const retryDelays = [10, 25, 50];
+        try {
+          let renamed = false;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+              fs.renameSync(tmp, filePath);
+              renamed = true;
               break;
-            }
-            if (attempt < retryDelays.length) {
-              sleepSyncBackoffCodex(retryDelays[attempt]);
+            } catch (err: any) {
+              if (!retryable.has(err?.code) || attempt === 3) {
+                if (!retryable.has(err?.code)) throw err;
+                break;
+              }
+              if (attempt < retryDelays.length) {
+                sleepSyncBackoffCodex(retryDelays[attempt]);
+              }
             }
           }
-        }
-        if (!renamed) {
+          if (!renamed) {
+            try {
+              if (fs.lstatSync(filePath).isSymbolicLink()) fs.unlinkSync(filePath);
+            } catch {}
+            fs.copyFileSync(tmp, filePath);
+          }
           try {
-            if (fs.lstatSync(filePath).isSymbolicLink()) fs.unlinkSync(filePath);
+            fs.chmodSync(filePath, 0o600);
           } catch {}
-          fs.copyFileSync(tmp, filePath);
+        } finally {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {}
         }
-        try {
-          fs.chmodSync(filePath, 0o600);
-        } catch {}
-      } finally {
-        try {
-          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        } catch {}
-      }
-    };
+      };
 
-    const serialized = JSON.stringify(updatedAuth, null, 2);
-    if (profileDir) {
-      writeAtomic(path.join(profileDir, 'auth.json'), serialized);
-    }
-    if (isActiveOnDisk) {
-      const targetDecoded = parseCodexAuthObject(rawAuthJson);
-      let stillActive = false;
-      try {
-        const liveNow = new CodexVault().readDecodedActiveAuth();
-        if (liveNow && targetDecoded) {
-          stillActive = Boolean(
-            (targetDecoded.accountId && liveNow.accountId === targetDecoded.accountId) ||
-              (!targetDecoded.accountId &&
-                targetDecoded.email &&
-                liveNow.email?.toLowerCase() === targetDecoded.email.toLowerCase())
-          );
-        }
-      } catch {}
-      if (stillActive) {
-        writeAtomic(getActiveCodexAuthPath(), serialized);
-        // Cross-OS parity: when `cli_auth_credentials_store = "keyring"` (or `"auto"` with an
-        // existing keyring entry), mirror the rotated single-use RTR token as compact single-line
-        // JSON into the OS keyring so macOS `/usr/bin/security` never hex-encodes newlines and
-        // Windows CredWriteW stays well under 2560 bytes.
+      const serialized = JSON.stringify(updatedAuth, null, 2);
+      if (profileDir) {
+        writeAtomic(path.join(profileDir, 'auth.json'), serialized);
+      }
+      if (isActiveOnDisk) {
+        let stillActive = false;
         try {
-          const vaultForKr = new CodexVault();
-          const kr = vaultForKr.resolveCodexKeyringAccounts();
-          if (kr.primaryAccount && (kr.storeMode === 'keyring' || kr.storeMode === 'auto')) {
-            const km = new KeyringManager();
-            const shouldWriteKeyring =
-              kr.storeMode === 'keyring' || km.readGenericEntry('Codex Auth', kr.primaryAccount) !== null;
-            if (shouldWriteKeyring) {
-              const compactSerialized = JSON.stringify(updatedAuth);
-              await km
-                .writeGenericEntryAsync('Codex Auth', kr.primaryAccount, compactSerialized)
-                .catch(() => {});
-            }
+          const liveNow = new CodexVault().readDecodedActiveAuth();
+          if (liveNow && targetDecoded) {
+            stillActive = Boolean(
+              (targetDecoded.accountId && liveNow.accountId === targetDecoded.accountId) ||
+                (!targetDecoded.accountId &&
+                  targetDecoded.email &&
+                  liveNow.email?.toLowerCase() === targetDecoded.email.toLowerCase())
+            );
           }
         } catch {}
+        if (stillActive) {
+          writeAtomic(getActiveCodexAuthPath(), serialized);
+          // Cross-OS parity: when `cli_auth_credentials_store = "keyring"` (or `"auto"` with an
+          // existing keyring entry), mirror the rotated single-use RTR token as compact single-line
+          // JSON into the OS keyring so macOS `/usr/bin/security` never hex-encodes newlines and
+          // Windows CredWriteW stays well under 2560 bytes.
+          try {
+            const vaultForKr = new CodexVault();
+            const kr = vaultForKr.resolveCodexKeyringAccounts();
+            if (kr.primaryAccount && (kr.storeMode === 'keyring' || kr.storeMode === 'auto')) {
+              const km = new KeyringManager();
+              const shouldWriteKeyring =
+                kr.storeMode === 'keyring' || km.readGenericEntry('Codex Auth', kr.primaryAccount) !== null;
+              if (shouldWriteKeyring) {
+                const compactSerialized = JSON.stringify(updatedAuth);
+                await km
+                  .writeGenericEntryAsync('Codex Auth', kr.primaryAccount, compactSerialized)
+                  .catch(() => {});
+              }
+            }
+          } catch {}
+        }
       }
-    }
 
-    return parseCodexAuthObject(updatedAuth);
+      return parseCodexAuthObject(updatedAuth);
+    } finally {
+      this.releaseCodexRtrProcessLock(processLock);
+    }
   }
 
   /**
@@ -7789,7 +8052,7 @@ export class CodexQuotaService {
         'OAI-App-Brand': 'codex',
         originator: 'codex_vscode',
         'x-openai-codex-pricing-chooser': '1',
-        'User-Agent': 'codex_vscode/26.1209.41427',
+        'User-Agent': 'codex_vscode/26.1215.61830',
         Accept: 'application/json'
       };
       if (accountId) {
@@ -7819,6 +8082,22 @@ export class CodexQuotaService {
                 reject(e);
               }
             } else {
+              if (res.statusCode === 429) {
+                const retryAfterRaw = res.headers['retry-after'];
+                let backoffMs = 30_000;
+                if (typeof retryAfterRaw === 'string' && retryAfterRaw.trim()) {
+                  const secs = Number(retryAfterRaw.trim());
+                  if (Number.isFinite(secs) && secs > 0) {
+                    backoffMs = Math.min(120_000, Math.max(5_000, secs * 1000));
+                  } else {
+                    const untilMs = Date.parse(retryAfterRaw.trim());
+                    if (Number.isFinite(untilMs) && untilMs > Date.now()) {
+                      backoffMs = Math.min(120_000, Math.max(5_000, untilMs - Date.now()));
+                    }
+                  }
+                }
+                this.whamBackoffUntil = Math.max(this.whamBackoffUntil, Date.now() + backoffMs);
+              }
               const parsedErr = parseCodexErrorBody(body);
               const err: any = new Error(
                 parsedErr.message || `wham/usage HTTP ${res.statusCode}`
@@ -7890,24 +8169,56 @@ export class CodexQuotaService {
           )
         : '';
 
-    const primaryWindowMins =
-      typeof primary?.limit_window_seconds === 'number'
+    const hasSecondary = Boolean(
+      secondary &&
+        typeof secondary === 'object' &&
+        (secondaryRemPct !== null ||
+          typeof secondary.limit_window_seconds === 'number' ||
+          typeof secondary.reset_at === 'number')
+    );
+    const primaryResetAfterSec =
+      typeof primary?.reset_after_seconds === 'number'
+        ? primary.reset_after_seconds
+        : primaryResetAtMs !== undefined
+          ? (primaryResetAtMs - Date.now()) / 1000
+          : undefined;
+    const explicitPrimaryWindowMins =
+      typeof primary?.limit_window_seconds === 'number' && primary.limit_window_seconds > 0
         ? Math.round(primary.limit_window_seconds / 60)
-        : 300;
+        : typeof primary?.window_minutes === 'number' && primary.window_minutes > 0
+          ? Math.round(primary.window_minutes)
+          : undefined;
+    const inferredWeeklySingle = Boolean(
+      primaryRemPct !== null &&
+        !hasSecondary &&
+        explicitPrimaryWindowMins === undefined &&
+        ((typeof primaryResetAfterSec === 'number' && primaryResetAfterSec > 6 * 3600) ||
+          (planTier === 'FREE' && primaryRemPct === 100 && primaryResetAfterSec === undefined))
+    );
+    const primaryWindowMins =
+      explicitPrimaryWindowMins ??
+      (inferredWeeklySingle
+        ? 10080
+        : planTier === 'FREE' && !hasSecondary
+          ? undefined
+          : 300);
     const secondaryWindowMins =
-      typeof secondary?.limit_window_seconds === 'number'
+      typeof secondary?.limit_window_seconds === 'number' && secondary.limit_window_seconds > 0
         ? Math.round(secondary.limit_window_seconds / 60)
-        : 10080;
+        : typeof secondary?.window_minutes === 'number' && secondary.window_minutes > 0
+          ? Math.round(secondary.window_minutes)
+          : 10080;
 
     // Single-window no-5h-cap plans (e.g. Free/Go/custom 7-day-only or 24h-only accounts):
-    // when secondary_window is absent and primary_window spans >= 24h, store it in codex7d
-    // so UI, Status Bar, Hover, and Recommendation treat it honestly without faking a 5h cap.
+    // when secondary_window is absent (or empty `{}`) and primary_window spans >= 24h
+    // (or reset horizon exceeds 6h without explicit limit_window_seconds), store it in codex7d
+    // so UI, Status Bar, Hover, Relay, and Recommendation treat it honestly without faking a 5h cap.
     const isSingleWeeklyPrimary = Boolean(
       primaryRemPct !== null &&
         secondaryRemPct === null &&
-        !secondary &&
-        typeof primary?.limit_window_seconds === 'number' &&
-        primaryWindowMins >= 1440
+        !hasSecondary &&
+        (inferredWeeklySingle ||
+          (typeof primaryWindowMins === 'number' && primaryWindowMins >= 1440))
     );
 
     const eff5hPct = isSingleWeeklyPrimary ? null : primaryRemPct;
@@ -8059,12 +8370,22 @@ export class CodexQuotaService {
   ): Promise<{ summary: QuotaSummary | null; metric: CachedQuotaMetric | null }> {
     const decodedInitial = codexVault.readDecodedActiveAuth();
     if (!decodedInitial || decodedInitial.authMode === 'apikey') {
-      if (!decodedInitial) {
-        this.cachedSummary = null;
-        this.cachedMetric = null;
-        this.lastFetchTime = 0;
-      }
+      this.cachedSummary = null;
+      this.cachedMetric = null;
+      this.cachedMetricAccountKey = null;
+      this.lastFetchTime = 0;
       return { summary: null, metric: null };
+    }
+    if (!forceRefresh && this.whamBackoffUntil > Date.now()) {
+      const matchesBackoffIdentity =
+        this.cachedSummary &&
+        ((decodedInitial.accountId && this.cachedSummary.accountId === decodedInitial.accountId) ||
+          (!decodedInitial.accountId &&
+            decodedInitial.email &&
+            this.cachedSummary.email?.toLowerCase() === decodedInitial.email.toLowerCase()));
+      return matchesBackoffIdentity
+        ? { summary: this.cachedSummary, metric: this.cachedMetric }
+        : { summary: null, metric: null };
     }
     if (!decodedInitial.accessToken && !decodedInitial.refreshToken) {
       const accountKeyMissing = decodedInitial.accountId || decodedInitial.email?.toLowerCase() || '';
@@ -8225,6 +8546,7 @@ export class CodexQuotaService {
         );
         this.cachedSummary = summary;
         this.cachedMetric = metric;
+        this.cachedMetricAccountKey = accountKey || '__unidentified__';
         this.lastFetchTime = Date.now();
         if (!refreshTokenConfirmedDead) {
           this.activeAuthHealth = {
@@ -8290,7 +8612,8 @@ export class CodexQuotaService {
   public async refreshProfileQuota(
     profileId: string,
     codexVault: CodexVault,
-    allowActiveCacheUpdate = true
+    allowActiveCacheUpdate = true,
+    force = true
   ): Promise<CachedQuotaMetric | null> {
     const existing = this.inFlightProfileRefresh.get(profileId);
     if (existing) {
@@ -8320,6 +8643,21 @@ export class CodexQuotaService {
             return null;
           }
         })();
+        if (!force) {
+          const nowMs = Date.now();
+          if (this.whamBackoffUntil > nowMs) {
+            return existingMeta?.cachedQuota || null;
+          }
+          const isBrokenMeta =
+            existingMeta?.authStatus === 'revoked' || existingMeta?.authStatus === 'expired';
+          const lastRefreshMs = Math.max(
+            this.lastProfileRefreshAt.get(profileId) || 0,
+            existingMeta?.cachedQuota?.updatedAt || 0
+          );
+          if (!isBrokenMeta && existingMeta?.cachedQuota && nowMs - lastRefreshMs < 45_000) {
+            return existingMeta.cachedQuota;
+          }
+        }
         const activeDecoded = codexVault.readDecodedActiveAuth();
         let rawAuth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
         const vaultRtBefore =
@@ -8505,6 +8843,7 @@ export class CodexQuotaService {
             !refreshTokenChanged
         );
         codexVault.updateProfileCachedQuota(profileId, metric);
+        this.lastProfileRefreshAt.set(profileId, Date.now());
         if (!refreshTokenConfirmedDead) {
           codexVault.updateProfileAuthHealth(profileId, {
             authStatus: 'ok',
@@ -8514,6 +8853,7 @@ export class CodexQuotaService {
         if (stillActiveOnDisk && allowActiveCacheUpdate) {
           this.cachedSummary = summary;
           this.cachedMetric = metric;
+          this.cachedMetricAccountKey = accountKey || '__unidentified__';
           this.lastFetchTime = Date.now();
           if (!refreshTokenConfirmedDead) {
             this.activeAuthHealth = {
@@ -8525,6 +8865,7 @@ export class CodexQuotaService {
         }
         return metric;
       } catch (err: any) {
+        this.lastProfileRefreshAt.set(profileId, Date.now() - 25_000);
         const skipPlain401 = isClaimed || (isActiveOnDisk && this.hasLiveCodexChild());
         const failure = classifyCodexAuthFailure(err?.whamErr || err, err?.refreshErr, skipPlain401);
         if (failure) {
@@ -8582,7 +8923,7 @@ export class CodexQuotaService {
         const recentCheck = Math.max(p.authCheckedAt || 0, p.cachedQuota?.updatedAt || 0);
         return now - recentCheck >= 30_000;
       })
-      .map((p) => this.refreshProfileQuota(p.id, codexVault));
+      .map((p) => this.refreshProfileQuota(p.id, codexVault, true, false));
     if (
       !activeMatched &&
       (activeLive.email || activeLive.accountId) &&
@@ -8603,7 +8944,8 @@ export class CodexQuotaService {
 
   public async refreshProfileIds(
     profileIds: ReadonlySet<string>,
-    codexVault: CodexVault
+    codexVault: CodexVault,
+    force = false
   ): Promise<number> {
     if (!profileIds.size) return 0;
     const profiles = codexVault
@@ -8611,21 +8953,21 @@ export class CodexQuotaService {
       .filter((p) => profileIds.has(p.id) && this.profileAuthFileMayBeChatGpt(p));
     if (profiles.length === 0) return 0;
     const results = await Promise.allSettled(
-      profiles.map((p) => this.refreshProfileQuota(p.id, codexVault))
+      profiles.map((p) => this.refreshProfileQuota(p.id, codexVault, true, force))
     );
     return results.filter((r) => r.status === 'fulfilled' && r.value).length;
   }
 
-  public async refreshAllProfiles(codexVault: CodexVault): Promise<number> {
+  public async refreshAllProfiles(codexVault: CodexVault, force = true): Promise<number> {
     const profiles = codexVault.listProfiles();
     const activeLive = codexVault.getLiveSessionInfo();
     const activeMatched = codexVault.findMatchingProfile(activeLive);
     const tasks: Array<Promise<CachedQuotaMetric | null>> = profiles
       .filter((p) => this.profileAuthFileMayBeChatGpt(p))
-      .map((p) => this.refreshProfileQuota(p.id, codexVault));
+      .map((p) => this.refreshProfileQuota(p.id, codexVault, true, force));
     if (!activeMatched && (activeLive.email || activeLive.accountId) && activeLive.authMode !== 'apikey') {
       tasks.push(
-        this.getActiveQuotaSummary(codexVault, true).then(res => res.metric)
+        this.getActiveQuotaSummary(codexVault, force).then(res => res.metric)
       );
     }
     const results = await Promise.all(tasks);
@@ -8643,7 +8985,8 @@ export class CodexQuotaService {
     liveMetric: CachedQuotaMetric | null,
     liveSession?: LiveSessionInfo,
     claimedProfileIds?: ReadonlySet<string> | readonly string[],
-    failoverRail?: FailoverRailConfig
+    failoverRail?: FailoverRailConfig,
+    failoverThresholdPct: number = FAILOVER_DEFAULT_THRESHOLD_PCT
   ): vscode.MarkdownString {
     const md = new vscode.MarkdownString('', true);
     md.isTrusted = {
@@ -8700,19 +9043,27 @@ export class CodexQuotaService {
 
     if (activeProfile || isUnsavedActive) {
       const m = liveDisplayMetric;
+      const isApiKeyHero =
+        activeProfile?.authMode === 'apikey' ||
+        liveSession?.authMode === 'apikey' ||
+        m?.plan === 'API_KEY';
       const planTier = (
-        activeProfile?.planOverride ||
-        m?.plan ||
-        liveSession?.planTier ||
-        'PLUS'
+        pickKnownPlan(
+          activeProfile?.planOverride,
+          m?.plan,
+          activeProfile?.cachedQuota?.plan,
+          liveSession?.planTier
+        ) || (isApiKeyHero ? 'API_KEY' : 'UNKNOWN')
       ).toUpperCase();
 
       const fallbackIdentity = liveSession?.email || liveSession?.accountId || 'active';
       const displayName = activeProfile
         ? activeProfile.name
-        : fallbackIdentity.includes('@')
-          ? fallbackIdentity.split('@')[0]
-          : fallbackIdentity;
+        : isApiKeyHero
+          ? 'OpenAI API Key'
+          : fallbackIdentity.includes('@')
+            ? fallbackIdentity.split('@')[0]
+            : fallbackIdentity;
       const safeDisplayName = escapeLabel(displayName);
       const displayEmail = activeProfile
         ? activeProfile.email
@@ -8729,8 +9080,12 @@ export class CodexQuotaService {
           : `${renderHoverPill('ACTIVE', 'active', isLight)}${activeCliPill}`;
 
       // 1. Hero Header + Subheader (matching Antigravity's exact top hierarchy)
+      const heroPlanPill =
+        planTier !== 'UNKNOWN' && planTier !== '--'
+          ? ` &nbsp;${renderHoverPill(formatPlanBadgeLabel(planTier), 'plan', isLight)}`
+          : '';
       md.appendMarkdown(
-        `### ${headerIcon} Charlier &nbsp;·&nbsp; **${safeDisplayName}** &nbsp;${renderHoverPill(formatPlanBadgeLabel(planTier), 'plan', isLight)} &nbsp;${statusPills}\n\n`
+        `### ${headerIcon} Charlier &nbsp;·&nbsp; **${safeDisplayName}**${heroPlanPill} &nbsp;${statusPills}\n\n`
       );
 
       const subParts: string[] = [`\`${displayEmail}\``];
@@ -8885,13 +9240,13 @@ export class CodexQuotaService {
         const l = resolveCodexWindowLayout(metric, plan);
         if (l.has5h) anyHas5h = true;
         if (l.has7d) anyHas7d = true;
-        if (!l.has5h && !l.has7d && plan !== 'FREE') anyUnsyncedNonFree = true;
+        if (!l.has5h && !l.has7d && plan !== 'FREE' && plan !== 'UNKNOWN') anyUnsyncedNonFree = true;
       };
       if (isUnsavedActive && (liveSession?.email || liveSession?.accountId)) {
         const uPlanProbe = (
           liveDisplayMetric?.plan ||
           liveSession.planTier ||
-          (liveSession.authMode === 'apikey' ? 'API_KEY' : 'PLUS')
+          (liveSession.authMode === 'apikey' ? 'API_KEY' : 'UNKNOWN')
         ).toUpperCase();
         inspectLayoutForColumn(liveDisplayMetric, uPlanProbe, liveSession.authMode === 'apikey' || uPlanProbe === 'API_KEY');
       }
@@ -8909,7 +9264,7 @@ export class CodexQuotaService {
         const plan = (
           p.planOverride ||
           m?.plan ||
-          (p.authMode === 'apikey' ? 'API_KEY' : 'PLUS')
+          (p.authMode === 'apikey' ? 'API_KEY' : 'UNKNOWN')
         ).toUpperCase();
         inspectLayoutForColumn(m, plan, p.authMode === 'apikey' || plan === 'API_KEY');
       }
@@ -8954,9 +9309,8 @@ export class CodexQuotaService {
         );
         const safeSaveTitle = `Save ${escapeHoverLinkTitle(uIdentityLabel)} to vault`;
         const uPlan = (
-          liveDisplayMetric?.plan ||
-          liveSession.planTier ||
-          (liveSession.authMode === 'apikey' ? 'API_KEY' : 'PLUS')
+          pickKnownPlan(liveDisplayMetric?.plan, liveSession.planTier) ||
+          (liveSession.authMode === 'apikey' ? 'API_KEY' : 'UNKNOWN')
         ).toUpperCase();
         const uLayout = resolveCodexWindowLayout(liveDisplayMetric, uPlan);
         const u5h = uLayout.text5h;
@@ -8968,6 +9322,7 @@ export class CodexQuotaService {
             : uPlan !== 'FREE' &&
                 uPlan !== 'GO' &&
                 uPlan !== 'API_KEY' &&
+                uPlan !== 'UNKNOWN' &&
                 (u5h !== '--' || u7d !== '--')
               ? 'incl.'
               : '--';
@@ -8983,10 +9338,14 @@ export class CodexQuotaService {
         const uSnap = needsReauth
           ? `<span style="color:${pal.crimson};">*stale*</span>`
           : '*live*';
+        const uPlanCell =
+          uPlan !== 'UNKNOWN' && uPlan !== '--'
+            ? renderHoverPill(formatPlanBadgeLabel(uPlan), 'plan', isLight)
+            : `<span style="color:${pal.muted};">--</span>`;
         const uRow = [
           padCell(`<span style="color:${pal.warnFg};">$(sparkle)</span>`),
           padCell(`**${uName}** &nbsp;${uBadge}${uCreditsPill} · [Save](command:charlier.saveProfile "${safeSaveTitle}")`),
-          padCell(renderHoverPill(formatPlanBadgeLabel(uPlan), 'plan', isLight)),
+          padCell(uPlanCell),
           ...(show5hColumn ? [padCell(renderHoverPct(u5h, true, isLight, needsReauth))] : []),
           padCell(renderHoverPct(u7d, true, isLight, needsReauth)),
           padCell(renderHoverPct(uRev, true, isLight, needsReauth)),
@@ -9004,13 +9363,15 @@ export class CodexQuotaService {
               activeProfileId: activeProfile?.id || activeProfileId
             })
           : [];
-      const activePlanForRail =
-        activeProfile?.planOverride ||
-        liveDisplayMetric?.plan ||
-        liveSession?.planTier ||
-        null;
       const activeAuthModeForRail =
         activeProfile?.authMode || liveSession?.authMode || null;
+      const activePlanForRail =
+        pickKnownPlan(
+          activeProfile?.planOverride,
+          liveDisplayMetric?.plan,
+          activeProfile?.cachedQuota?.plan,
+          liveSession?.planTier
+        ) || (activeAuthModeForRail === 'apikey' ? 'API_KEY' : null);
 
       for (const p of visible) {
         const isCurrent = p.id === resolvedActiveId;
@@ -9028,9 +9389,19 @@ export class CodexQuotaService {
                 claimedProfileIds: claimedSet
               })
             : null;
-        const railPill =
+        const railReadiness =
           railIdx >= 0 && railElig?.eligible
-            ? ` &nbsp;${renderHoverPill(`#${railIdx + 1}`, 'active', isLight)}`
+            ? assessStandbyFailoverReadiness({
+                provider: 'codex',
+                candidate: p,
+                thresholdPct: failoverThresholdPct,
+                normalizeCodexMetric: (cm, authMode) =>
+                  codexMetricForDisplay(healExpiredCodexMetric(cm), authMode)
+              })
+            : null;
+        const railPill =
+          railIdx >= 0 && railElig?.eligible && railReadiness
+            ? ` &nbsp;${renderFailoverHoverPill(railIdx + 1, railReadiness, isLight)}`
             : '';
         const pNeedsReauth =
           p.authStatus === 'revoked' ||
@@ -9044,7 +9415,7 @@ export class CodexQuotaService {
         const plan = (
           p.planOverride ||
           m?.plan ||
-          (p.authMode === 'apikey' ? 'API_KEY' : 'PLUS')
+          (p.authMode === 'apikey' ? 'API_KEY' : 'UNKNOWN')
         ).toUpperCase();
         const rowLayout = resolveCodexWindowLayout(m, plan);
         const c5h = rowLayout.text5h;
@@ -9055,6 +9426,7 @@ export class CodexQuotaService {
             : plan !== 'FREE' &&
                 plan !== 'GO' &&
                 plan !== 'API_KEY' &&
+                plan !== 'UNKNOWN' &&
                 (c5h !== '--' || c7d !== '--')
               ? 'incl.'
               : '--';
@@ -9099,7 +9471,7 @@ export class CodexQuotaService {
         const rowCells = [
           padCell(marker),
           padCell(accountCell),
-          padCell(renderHoverPill(formatPlanBadgeLabel(plan), 'plan', isLight)),
+          padCell(plan === 'UNKNOWN' ? '--' : renderHoverPill(formatPlanBadgeLabel(plan), 'plan', isLight)),
           ...(show5hColumn ? [padCell(renderHoverPct(c5h, isCurrent, isLight, pNeedsReauth))] : []),
           padCell(renderHoverPct(c7d, isCurrent, isLight, pNeedsReauth)),
           padCell(renderHoverPct(cRev, isCurrent, isLight, pNeedsReauth)),

@@ -3856,7 +3856,8 @@ test('Antigravity busted inactive persistence, full Google auth classification, 
   assert.equal(quota.classifyGoogleAuthFailure({ error: { status: 'PERMISSION_DENIED', details: [{ reason: 'TOS_VIOLATION' }] } })?.errorCode, 'TOS_VIOLATION');
   assert.equal(quota.classifyGoogleAuthFailure({ grpcStatus: '16', grpcMessage: 'UNAUTHENTICATED' })?.authStatus, 'revoked');
   assert.equal(quota.classifyGoogleAuthFailure({ authResult: { headless_auth_required: {} } })?.authStatus, 'revoked');
-  assert.equal(quota.classifyGoogleAuthFailure({}, 403)?.authStatus, 'revoked');
+  assert.equal(quota.classifyGoogleAuthFailure({}, 403), null, 'bare proxy/WAF HTTP 403 must stay transient, not sticky RE-AUTH');
+  assert.equal(quota.classifyGoogleAuthFailure({ error: { message: 'Account access denied: re-auth required' } }, 403)?.authStatus, 'revoked');
   assert.equal(quota.classifyGoogleAuthFailure({ ok: true }, 200), null);
 
   // 3. Busted inactive profile NEVER resets to 'ok' when fetchLicenses returns 200 {} while models/quota are empty
@@ -6740,4 +6741,1052 @@ test('Busted-last profile sorting by tier, compact two-line hover auth banners, 
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('v0.4.1 Relay readiness (window-agnostic WAIT/CHECK/G ONLY/C ONLY, matching-tier grey-out, Hover pills), agy 1.6.1 / codex 0.179.0 exhaustive tier parsers, and quota/window bug fixes', async () => {
+  const now = Date.now();
+  const in45m = new Date(now + 45 * 60_000).toISOString();
+  const in2h = new Date(now + 2 * 3600_000).toISOString();
+  const in3d = new Date(now + 72 * 3600_000).toISOString();
+  const ago10s = new Date(now - 10_000).toISOString();
+
+  // 1. Exhaustive agy 1.6.1 AntigravityExtension.UserTier (all 43 enum values + live main.js literals)
+  const agySvc = new quota.QuotaService();
+  const agyTierCases = [
+    ['gcp-ge-paygo-tier', 'ENTERPRISE'], // Regression: must NOT match `go-tier -> GO`!
+    ['ge-essentials-tier', 'TEAM'],      // New in agy 1.6.1
+    ['GE_ESSENTIALS_TIER', 'TEAM'],
+    ['g1-ultra-tier', 'ULTRA'],
+    ['g1-ultra-lite-tier', 'ULTRA_LITE'],
+    ['gcp-ge-ultra-tier', 'ULTRA'],
+    ['ws-ai-ultra-business-tier', 'ULTRA'],
+    ['g1-pro-tier', 'PRO'],
+    ['gdp-premium-tier', 'PRO'],
+    ['ge-business-premium-tier', 'PRO'],
+    ['gcp-ge-edu-pro-tier', 'PRO'],
+    ['gcp-ge-edu-pro-emerging-tier', 'PRO'],
+    ['ws-gemini-teams-premium-tier', 'PRO'],
+    ['ge-workspace-ai-expanded-access-tier', 'PRO'],
+    ['g1-plus-tier', 'PLUS'],
+    ['gcp-ge-plus-tier', 'PLUS'],
+    ['ge-workspace-business-plus-tier', 'PLUS'],
+    ['gcp-ge-edu-tier', 'EDU'],
+    ['gcp-ge-edu-emerging-tier', 'EDU'],
+    ['gcp-ge-edu-gov-emerging-tier', 'EDU'],
+    ['gcp-enterprise-tier', 'ENTERPRISE'],
+    ['enterprise-agent-tier', 'ENTERPRISE'],
+    ['agy-business-paygo-tier', 'ENTERPRISE'],
+    ['ge-workspace-enterprise-starter-tier', 'ENTERPRISE'],
+    ['ge-workspace-enterprise-standard-tier', 'ENTERPRISE'],
+    ['ge-workspace-enterprise-plus-tier', 'ENTERPRISE'],
+    ['googler-tier', 'ENTERPRISE'],
+    ['googler-dogfood-tier', 'ENTERPRISE'],
+    ['aida-tier', 'ENTERPRISE'],
+    ['standard-tier', 'TEAM'],
+    ['cs-standard-tier', 'TEAM'],
+    ['gcp-standard-tier', 'TEAM'],
+    ['gcp-ge-standard-tier', 'TEAM'],
+    ['gcp-ge-standard-emerging-tier', 'TEAM'],
+    ['ge-business-tier', 'TEAM'],
+    ['ge-business-trial-tier', 'TEAM'],
+    ['ge-workspace-business-starter-tier', 'TEAM'],
+    ['ge-workspace-business-standard-tier', 'TEAM'],
+    ['ws-gemini-teams-standard-tier', 'TEAM'],
+    ['ws-paygo-starter-tier', 'TEAM'],
+    ['ws-paygo-standard-tier', 'TEAM'],
+    ['gcp-ge-frontline-worker-tier', 'TEAM'],
+    ['gcp-ge-frontline-starter-tier', 'TEAM'],
+    ['go-tier', 'GO'],
+    ['free-tier', 'FREE'],
+    ['legacy-tier', 'FREE'],
+    ['unlicensed-tier', 'FREE'],
+    ['unprovisioned-tier', 'FREE'],
+    ['promo-starter', 'FREE']
+  ];
+  for (const [id, expected] of agyTierCases) {
+    assert.equal(agySvc.resolvePlanTier({ id }, undefined, false), expected, `agy tier ${id} -> ${expected}`);
+  }
+
+  // 2. Codex 0.179.0-alpha.5.1 / 26.1215.41732 newly covered plans
+  assert.equal(codex.normalizeCodexPlanTier('hc26'), 'ENTERPRISE');
+  assert.equal(codex.normalizeCodexPlanTier('family_basic'), 'PLUS');
+  assert.equal(codex.normalizeCodexPlanTier('family_premium'), 'PLUS');
+  assert.equal(codex.normalizeCodexPlanTier('guest'), 'FREE');
+  assert.equal(codex.normalizeCodexPlanTier('sci_plus'), 'PLUS');
+
+  // 3. Relay eligibility ordering: tier mismatch stays hidden even when auth-busted; matching-tier temporary blocks set showDisabledButton
+  const proAct = { id: 'a-pro', name: 'Active Pro', email: 'pro@charlier.dev', planOverride: 'PRO', updatedAt: now };
+  const freeBusted = { id: 'a-fb', name: 'Free Unverified', email: 'fb@charlier.dev', planOverride: 'FREE', authStatus: 'unverified', updatedAt: now };
+  const proBusted = { id: 'a-pb', name: 'Pro Unverified', email: 'pb@charlier.dev', planOverride: 'PRO', authStatus: 'unverified', updatedAt: now };
+  const agyUnk = { id: 'a-u', name: 'Unknown', email: 'u@charlier.dev', updatedAt: now };
+  const freeAct = { id: 'a-free', name: 'Free Act', email: 'f@charlier.dev', planOverride: 'FREE', updatedAt: now };
+
+  const eFreeBusted = values.isProfileEligibleForFailoverRail({ provider: 'antigravity', activeProfile: proAct, candidate: freeBusted });
+  assert.equal(eFreeBusted.eligible, false);
+  assert.equal(eFreeBusted.ineligibleKind, 'tier');
+  assert.ok(!eFreeBusted.showDisabledButton, 'FREE + VERIFY NEEDED under PRO must stay hidden (tier mismatch)');
+
+  const eProBusted = values.isProfileEligibleForFailoverRail({ provider: 'antigravity', activeProfile: proAct, candidate: proBusted });
+  assert.equal(eProBusted.eligible, false);
+  assert.equal(eProBusted.ineligibleKind, 'auth');
+  assert.equal(eProBusted.showDisabledButton, true);
+
+  const eUnkUnderPro = values.isProfileEligibleForFailoverRail({ provider: 'antigravity', activeProfile: proAct, candidate: agyUnk });
+  assert.equal(eUnkUnderPro.eligible, false);
+  assert.equal(eUnkUnderPro.ineligibleKind, 'unknown-plan');
+  assert.equal(eUnkUnderPro.showDisabledButton, true);
+
+  // Free active on Antigravity can back up onto any tier (Free or Paid)
+  assert.equal(
+    values.isProfileEligibleForFailoverRail({ provider: 'antigravity', activeProfile: freeAct, candidate: agyUnk }).eligible,
+    true
+  );
+
+  // Codex CLI CLAIMED sets showDisabledButton=true, API Key keeps showDisabledButton falsy
+  const cxPro = { id: 'c-pro', name: 'Cx Pro', email: 'cp@daspry.dev', authMode: 'chatgpt', planOverride: 'PRO', updatedAt: now };
+  const cxPlus = { id: 'c-plus', name: 'Cx Plus', email: 'cpl@daspry.dev', authMode: 'chatgpt', planOverride: 'PLUS', updatedAt: now };
+  const cxCliRes = values.isProfileEligibleForFailoverRail({ provider: 'codex', activeProfile: cxPro, candidate: cxPlus, claimedProfileIds: ['c-plus'] });
+  assert.equal(cxCliRes.eligible, false);
+  assert.equal(cxCliRes.cliPaused, true);
+  assert.equal(cxCliRes.showDisabledButton, true);
+
+  // 4. Window-agnostic assessStandbyFailoverReadiness across dual-window, 7d-only, 24h-only, 5hCappedBy7d, and AGY partial pools
+  // 4a. Codex dual-window both depleted picks MAX (later) reset
+  const cxBothDep = values.assessStandbyFailoverReadiness({
+    provider: 'codex',
+    candidate: {
+      ...cxPlus,
+      cachedQuota: {
+        plan: 'PLUS',
+        codex5h: '0%',
+        codex5hResetAtMs: now + 2 * 3600_000,
+        codex7d: '0%',
+        codex7dResetAtMs: now + 72 * 3600_000,
+        updatedAt: now
+      }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(cxBothDep.state, 'waiting');
+  assert.equal(cxBothDep.hasHeadroomNow, false);
+  assert.equal(cxBothDep.chipLabel, 'WAIT · 3d');
+
+  // 4b. Codex single-window 7d-only (NO 5h window)
+  const cxSingle7d = values.assessStandbyFailoverReadiness({
+    provider: 'codex',
+    candidate: {
+      ...cxPlus,
+      cachedQuota: {
+        plan: 'PLUS',
+        codex5h: '--',
+        codex7d: '3%',
+        codex7dResetAtMs: now + 45 * 60_000,
+        codex7dWindowMins: 10080,
+        updatedAt: now
+      }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(cxSingle7d.state, 'waiting');
+  assert.equal(cxSingle7d.chipLabel, 'WAIT · 45m');
+
+  // 4c. Codex single-window 24h-only (daily)
+  const cxSingle24h = values.assessStandbyFailoverReadiness({
+    provider: 'codex',
+    candidate: {
+      ...cxPlus,
+      cachedQuota: {
+        plan: 'GO',
+        codex5h: '--',
+        codex7d: '0%',
+        codex7dResetAtMs: now + 6 * 3600_000,
+        codex7dWindowMins: 1440,
+        updatedAt: now
+      }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(cxSingle24h.state, 'waiting');
+  assert.equal(cxSingle24h.chipLabel, 'WAIT · 6h');
+
+  // 4d. Antigravity single-window 7d-only both pools empty picks MIN (sooner) recovery ETA
+  const agyBothDep = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: {
+      id: 'a-u7', name: 'Ultra 7d', email: 'u7@charlier.dev', planOverride: 'ULTRA', updatedAt: now,
+      cachedQuota: { plan: 'ULTRA', gemini: '0%', gemini7d: '0%', gemini7dReset: in2h, claudeGpt: '0%', claude7d: '0%', claude7dReset: in3d, argon: '--', updatedAt: now }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(agyBothDep.state, 'waiting');
+  assert.equal(agyBothDep.hasHeadroomNow, false);
+  assert.equal(agyBothDep.chipLabel, 'WAIT · 2h');
+
+  // 4e. Antigravity Paid partial-pool readiness (G healthy, C depleted -> G ONLY; C healthy, G 5hCappedBy7d -> C ONLY)
+  const agyGOnly = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: {
+      ...proAct,
+      id: 'a-g1',
+      cachedQuota: { plan: 'PRO', gemini: '80%', gemini7d: '80%', claudeGpt: '0%', claude5h: '0%', claude5hReset: in45m, claude7d: '90%', argon: '--', updatedAt: now }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(agyGOnly.state, 'partial-gemini');
+  assert.equal(agyGOnly.hasHeadroomNow, true);
+  assert.equal(agyGOnly.chipLabel, 'G ONLY');
+
+  const agyCOnly = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: {
+      ...proAct,
+      id: 'a-c1',
+      cachedQuota: { plan: 'PRO', gemini: '0%', gemini5h: '0%', gemini5hCappedBy7d: true, gemini7d: '0%', gemini7dReset: in3d, claudeGpt: '100%', claude5h: '100%', claude7d: '100%', argon: '--', updatedAt: now }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(agyCOnly.state, 'partial-claude');
+  assert.equal(agyCOnly.hasHeadroomNow, true);
+  assert.equal(agyCOnly.chipLabel, 'C ONLY');
+  assert.equal(agyCOnly.resetEta, '3d');
+
+  // 5. hasUnconfirmedExpiredReset catches locally healed resets where updatedAt < resetAt <= now
+  assert.equal(
+    values.hasUnconfirmedExpiredReset('antigravity', { plan: 'PRO', gemini: '0%', gemini7d: '0%', gemini7dReset: ago10s, claudeGpt: '100%', argon: '--', updatedAt: now - 30_000 }, now),
+    true
+  );
+  assert.equal(
+    values.hasUnconfirmedExpiredReset('antigravity', { plan: 'PRO', gemini: '100%', gemini7d: '100%', gemini7dReset: ago10s, claudeGpt: '100%', argon: '--', updatedAt: now - 5_000 }, now),
+    false,
+    'snapshot fetched AFTER reset timestamp must not flag unconfirmed'
+  );
+  assert.equal(
+    values.hasUnconfirmedExpiredReset('codex', { plan: 'PLUS', gemini: '100%', claudeGpt: '100%', argon: '--', codex5h: '100%', codex5hResetAtMs: now - 10_000, updatedAt: now - 30_000 }, now),
+    true
+  );
+
+  // 6. Hover Matrix pills: AGY `#1 · G`, `$(clock) #2 wait`, `#3 check` + Codex Bug #7 (activeProfile.cachedQuota.plan)
+  const agyHover = agySvc.buildAccountsHoverTooltip(
+    [
+      { ...proAct, cachedQuota: { plan: 'PRO', gemini: '90%', claudeGpt: '90%', argon: '--', updatedAt: now } },
+      { id: 'h-g', name: 'GOnly', email: 'g@charlier.dev', planOverride: 'PRO', updatedAt: now - 1000, cachedQuota: { plan: 'PRO', gemini: '90%', claudeGpt: '0%', claude5h: '0%', claude5hReset: in45m, claude7d: '80%', argon: '--', updatedAt: now } },
+      { id: 'h-w', name: 'Waiting', email: 'w@charlier.dev', planOverride: 'PRO', updatedAt: now - 2000, cachedQuota: { plan: 'PRO', gemini: '0%', gemini7d: '0%', gemini7dReset: in2h, claudeGpt: '0%', claude7d: '0%', claude7dReset: in3d, argon: '--', updatedAt: now } },
+      { id: 'h-c', name: 'NoData', email: 'c@charlier.dev', planOverride: 'PRO', updatedAt: now - 3000 }
+    ],
+    'a-pro',
+    'pro@charlier.dev',
+    null,
+    null,
+    { enabled: true, queue: ['h-g', 'h-w', 'h-c'] },
+    5
+  );
+  assert.match(agyHover.value, /#1&nbsp;·&nbsp;G/);
+  assert.match(agyHover.value, /\$\(clock\)&nbsp;#2&nbsp;wait/);
+  assert.match(agyHover.value, /#3&nbsp;check/);
+
+  const cxSvc = new codex.CodexQuotaService();
+  const cxHover = cxSvc.buildCodexHoverTooltip(
+    [
+      { id: 'cx-act', name: 'Active', email: 'a@daspry.dev', accountId: 'acc-a', authMode: 'chatgpt', cachedQuota: { plan: 'PRO', codex5h: '80%', codex7d: '80%', updatedAt: now }, updatedAt: now },
+      { id: 'cx-free', name: 'FreeMismatch', email: 'f@daspry.dev', accountId: 'acc-f', authMode: 'chatgpt', planOverride: 'FREE', cachedQuota: { plan: 'FREE', codex7d: '100%', updatedAt: now }, updatedAt: now - 1000 },
+      { id: 'cx-wait', name: 'WaitPro', email: 'w@daspry.dev', accountId: 'acc-w', authMode: 'chatgpt', planOverride: 'PRO', cachedQuota: { plan: 'PRO', codex5h: '0%', codex5hResetAtMs: now + 3600_000, codex7d: '80%', updatedAt: now }, updatedAt: now - 2000 }
+    ],
+    'cx-act',
+    null, // no liveMetric
+    { email: 'a@daspry.dev', accountId: 'acc-a', authMode: 'chatgpt', hasOAuthCreds: true }, // no liveSession.planTier!
+    null,
+    { enabled: true, queue: ['cx-free', 'cx-wait'] },
+    5
+  );
+  assert.doesNotMatch(cxHover.value, /FreeMismatch[^\n]*\*\*(?:\$\(clock\)&nbsp;)?#1\b/, 'Codex Hover must read activeProfile.cachedQuota.plan so FREE never gets #1 behind PRO');
+  assert.match(cxHover.value, /WaitPro[^\n]*\$\(clock\)&nbsp;#2&nbsp;wait/);
+
+  // 7. Scathing quota/window bug fixes:
+  // 7a. Bug #3: Antigravity single-window resetless 100% overwrites stale cached 0%
+  agySvc.postCloudCodeJson = async (_tok, ep) => {
+    if (ep.includes('loadCodeAssist')) return { status: 200, data: { paidTier: { id: 'g1-ultra-tier' } } };
+    if (ep.includes('fetchAvailableModels')) {
+      return { status: 200, data: { models: { 'gemini-4-hydrogen': { quotaInfo: { remainingFraction: 1 } } } } };
+    }
+    return { status: 200, data: { groups: [] } };
+  };
+  agySvc.getAICodeJson = async () => ({ status: 200, data: { licenses: [] } });
+  const mockVault = {
+    getProfileAccessToken: () => ({ accessToken: 'at', expiryMs: now + 3_600_000 }),
+    getProfileRefreshToken: () => 'rt',
+    updateInactiveProfileToken: () => {},
+    updateProfileCachedQuota: () => {},
+    updateProfileAuthHealth: () => true
+  };
+  const healedSingle = await agySvc.refreshInactiveProfile(
+    {
+      id: 'u-resetless',
+      name: 'Ultra Single',
+      email: 'us@charlier.dev',
+      updatedAt: now,
+      cachedQuota: { plan: 'ULTRA', gemini: '0%', gemini7d: '0%', gemini7dReset: in3d, claudeGpt: '--', argon: '--', updatedAt: now - 60_000 }
+    },
+    mockVault,
+    true
+  );
+  assert.equal(healedSingle?.gemini7d, '100%', 'resetless live 100% on single-window account must overwrite stale 0%');
+  assert.equal(healedSingle?.gemini7dReset, undefined);
+
+  // 7b. Bug #10d: claude5hReset > 6h promotes to claude7dReset
+  const promotedClaude = values.healExpiredAntigravityMetricCore({
+    plan: 'PRO',
+    gemini: '100%',
+    claudeGpt: '50%',
+    claude5h: '50%',
+    claude5hReset: in3d,
+    claude7d: '50%',
+    argon: '--',
+    updatedAt: now
+  });
+  assert.equal(promotedClaude?.claude5hReset, undefined);
+  assert.equal(promotedClaude?.claude7dReset, in3d);
+
+  // 7c. Bug #10: Codex parseWhamUsagePayload treats empty `{}` secondary_window as absent & infers weekly when reset > 6h without limit_window_seconds
+  const parsedEmptySec = cxSvc.parseWhamUsagePayload(
+    {
+      plan_type: 'go',
+      rate_limit: {
+        primary_window: { used_percent: 40, reset_after_seconds: 5 * 86400 },
+        secondary_window: {}
+      }
+    },
+    { email: 'g@daspry.dev', accountId: 'acc-g', authMode: 'chatgpt', planTier: 'GO', hasOAuthCreds: true }
+  );
+  assert.equal(parsedEmptySec.metric.codex5h, '--', 'empty {} secondary_window with >6h reset must NOT fabricate 5h window');
+  assert.equal(parsedEmptySec.metric.codex7d, '60%');
+
+  // 7d. Bug #6: resolveBestStandbyProfile never misclassifies UNKNOWN plan as FREE and never clamps 0% RE-AUTH rescue to 1%
+  const unkBest = values.resolveBestStandbyProfile({
+    provider: 'antigravity',
+    profiles: [
+      { ...proAct, cachedQuota: { plan: 'PRO', gemini: '2%', claudeGpt: '2%', argon: '--', updatedAt: now } },
+      { id: 'u-cand', name: 'Unfetched', email: 'uc@charlier.dev', updatedAt: now, cachedQuota: { plan: 'UNKNOWN', gemini: '100%', claudeGpt: '100%', argon: '--', updatedAt: now } }
+    ],
+    activeProfileId: 'a-pro',
+    activeMinPct: 2,
+    activeNeedsAction: false,
+    activePlan: 'PRO'
+  });
+  assert.equal(unkBest, null, 'UNKNOWN plan standby must never be recommended as Free fallback behind a Paid Hero');
+
+  const reauthBest = values.resolveBestStandbyProfile({
+    provider: 'antigravity',
+    profiles: [
+      { ...proAct, authStatus: 'revoked', cachedQuota: { plan: 'PRO', gemini: '100%', claudeGpt: '100%', argon: '--', updatedAt: now } },
+      { id: 'p-half', name: 'Half Pro', email: 'hp@charlier.dev', planOverride: 'PRO', updatedAt: now, cachedQuota: { plan: 'PRO', gemini: '0%', claudeGpt: '100%', argon: '--', updatedAt: now } }
+    ],
+    activeProfileId: 'a-pro',
+    activeMinPct: 100,
+    activeNeedsAction: true,
+    activePlan: 'PRO'
+  });
+  assert.equal(reauthBest?.profile.id, 'p-half');
+  assert.equal(reauthBest?.scorePct, 50, 'RE-AUTH rescue with G=0%/C=100% must NOT fabricate a fake 1% headroom');
+
+  // 8. Adversarial audit regression checks:
+  // 8a. Confirmed healthy (>floor) standby with expired reset & unrelated pool reset never false-triggers hasUnconfirmedExpiredReset
+  assert.equal(
+    values.hasUnconfirmedExpiredReset(
+      'antigravity',
+      { plan: 'PRO', gemini: '90%', gemini5h: '90%', gemini5hReset: ago10s, claudeGpt: '0%', claude5h: '0%', claude5hReset: ago10s, argon: '--', updatedAt: now - 30_000 },
+      now,
+      { thresholdPct: 5, triggeredPoolKey: 'gemini', plan: 'PRO' }
+    ),
+    false,
+    'healthy Gemini 90% with expired reset + depleted Claude reset must NOT block Gemini trigger'
+  );
+  const healedHealthyCodex = codex.healExpiredCodexMetric({
+    plan: 'PLUS',
+    gemini: '90%',
+    claudeGpt: '80%',
+    argon: '--',
+    codex5h: '90%',
+    codex5hResetAtMs: now - 10_000,
+    codex7d: '80%',
+    updatedAt: now - 30_000
+  });
+  assert.equal(
+    values.hasUnconfirmedExpiredReset('codex', healedHealthyCodex, now, { thresholdPct: 5 }),
+    false,
+    'Codex standby confirmed at 90% before reset must NOT be rejected offline after local heal'
+  );
+  const healedEmptyCodex = codex.healExpiredCodexMetric({
+    plan: 'PLUS',
+    gemini: '0%',
+    claudeGpt: '80%',
+    argon: '--',
+    codex5h: '0%',
+    codex5hResetAtMs: now - 10_000,
+    codex7d: '80%',
+    updatedAt: now - 30_000
+  });
+  assert.equal(
+    values.hasUnconfirmedExpiredReset('codex', healedEmptyCodex, now, { thresholdPct: 5 }),
+    true,
+    'Codex standby at 0% before reset MUST require live probe after local heal'
+  );
+
+  // 8b. activePlan='UNKNOWN' falls back to activeProfile.planOverride instead of short-circuiting
+  assert.equal(
+    values.isProfileEligibleForFailoverRail({
+      provider: 'antigravity',
+      activeProfile: proAct,
+      activePlan: 'UNKNOWN',
+      candidate: { id: 'a-f2', name: 'Free', email: 'f2@charlier.dev', planOverride: 'FREE', updatedAt: now }
+    }).ineligibleKind,
+    'tier',
+    'UNKNOWN activePlan must fall back to activeProfile.planOverride (PRO -> FREE is tier mismatch)'
+  );
+
+  // 8c. UNKNOWN standby behind FREE active is never promoted to Paid/PRO in Best Standby
+  const freeBestVsUnk = values.resolveBestStandbyProfile({
+    provider: 'antigravity',
+    profiles: [
+      { ...freeAct, cachedQuota: { plan: 'FREE', gemini: '2%', claudeGpt: '--', argon: '--', updatedAt: now } },
+      { id: 'f-good', name: 'Free 90', email: 'fg@charlier.dev', planOverride: 'FREE', updatedAt: now, cachedQuota: { plan: 'FREE', gemini: '90%', claudeGpt: '--', argon: '--', updatedAt: now } },
+      { id: 'u-mid', name: 'Unk 60', email: 'um@charlier.dev', updatedAt: now, cachedQuota: { plan: 'UNKNOWN', gemini: '60%', claudeGpt: '--', argon: '--', updatedAt: now } }
+    ],
+    activeProfileId: 'a-free',
+    activeMinPct: 2,
+    activeNeedsAction: false,
+    activePlan: 'FREE'
+  });
+  assert.equal(freeBestVsUnk?.profile.id, 'f-good', 'confirmed FREE 90% must beat UNKNOWN 60% (no fake PRO promotion)');
+
+  // 8d. assessStandbyFailoverReadiness compares numeric 5h reset vs relative string 7d reset cleanly
+  const cxMixedResets = values.assessStandbyFailoverReadiness({
+    provider: 'codex',
+    candidate: {
+      ...cxPlus,
+      cachedQuota: {
+        plan: 'PLUS',
+        codex5h: '0%',
+        codex5hResetAtMs: now + 2 * 3600_000,
+        codex7d: '0%',
+        codex7dReset: '4d 2h',
+        updatedAt: now
+      }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(cxMixedResets.chipLabel, 'WAIT · 4d 2h');
+
+  // 8e. Paid profile with only cached gemini7d receiving fresh <=6h non-matching reset populates gemini5h (not gemini7d)
+  const in4h = new Date(now + 4 * 3600_000).toISOString();
+  agySvc.postCloudCodeJson = async (_tok, ep) => {
+    if (ep.includes('loadCodeAssist')) return { status: 200, data: { paidTier: { id: 'g1-pro-tier' } } };
+    if (ep.includes('fetchAvailableModels')) {
+      return { status: 200, data: { models: { 'gemini-4-hydrogen': { quotaInfo: { remainingFraction: 0.4, resetTime: in4h } } } } };
+    }
+    return { status: 200, data: { groups: [] } };
+  };
+  const fresh5hPaid = await agySvc.refreshInactiveProfile(
+    {
+      id: 'p-4h',
+      name: 'Paid 4h',
+      email: 'p4h@charlier.dev',
+      updatedAt: now,
+      cachedQuota: { plan: 'PRO', gemini: '100%', gemini7d: '100%', gemini7dReset: in3d, claudeGpt: '100%', argon: '--', updatedAt: now - 60_000 }
+    },
+    mockVault,
+    true
+  );
+  assert.equal(fresh5hPaid?.gemini5h, '40%', 'fresh <=6h non-matching reset on Paid must populate gemini5h');
+  assert.equal(fresh5hPaid?.gemini7d, '100%', 'gemini7d must stay intact when a fresh <=6h 5h window burns');
+
+  // 8f. Codex applyLiveRateLimitsPush rejects cross-account cachedMetric bleed and clears resetAtMs at 100%
+  const bleedSvc = new codex.CodexQuotaService();
+  const fakeVaultA = {
+    readDecodedActiveAuth: () => ({ email: 'a@daspry.dev', accountId: 'acc-a', authMode: 'chatgpt', planTier: 'PRO' }),
+    findMatchingProfile: () => null,
+    updateProfileCachedQuota: () => {},
+    updateProfileAuthHealth: () => {}
+  };
+  const fakeVaultB = {
+    readDecodedActiveAuth: () => ({ email: 'b@daspry.dev', accountId: 'acc-b', authMode: 'chatgpt', planTier: 'PLUS' }),
+    findMatchingProfile: () => null,
+    updateProfileCachedQuota: () => {},
+    updateProfileAuthHealth: () => {}
+  };
+  bleedSvc.applyLiveRateLimitsPush(fakeVaultA, {
+    planType: 'pro',
+    primary: { usedPercent: 95, resetsAt: Math.floor((now - 10_000) / 1000) },
+    secondary: { usedPercent: 50, resetsAt: Math.floor((now + 86_400_000) / 1000) },
+    credits: { hasCredits: true, balance: '$25.00' }
+  });
+  const pushB = bleedSvc.applyLiveRateLimitsPush(fakeVaultB, {
+    planType: 'plus',
+    primary: { usedPercent: 0 },
+    secondary: { usedPercent: 0 }
+  });
+  assert.equal(pushB?.codexCreditsBalance, undefined, 'Account A credits balance must NEVER bleed into Account B live push');
+  assert.equal(pushB?.codex5hResetAtMs, undefined, 'server-confirmed 100% push must NOT inherit stale resetAtMs');
+  assert.equal(pushB?.codex7dResetAtMs, undefined);
+});
+
+test('v0.4.1 Round 2: resolveAntigravityModelPool, active-model-aware readiness (zero Claude<->Gemini swaps), and Hover Matrix override', () => {
+  const now = Date.now();
+  const in2h = new Date(now + 2 * 3600_000).toISOString();
+  const in4d = new Date(now + 4 * 86400_000).toISOString();
+
+  // 1. resolveAntigravityModelPool maps MODEL_PLACEHOLDER_M* through GetUserStatus clientModelConfigs
+  const configs = [
+    { label: 'Gemini Neon (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M535' } },
+    { label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M402' } },
+    { label: 'Orchestrator (Carbon)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M510' } },
+    { label: 'GPT-OSS 120B (Medium)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M35' } }
+  ];
+  assert.equal(values.resolveAntigravityModelPool('MODEL_PLACEHOLDER_M535', configs), 'gemini');
+  assert.equal(values.resolveAntigravityModelPool('MODEL_PLACEHOLDER_M510', configs), 'gemini');
+  assert.equal(
+    values.resolveAntigravityModelPool('MODEL_PLACEHOLDER_M510', configs, { hasStandaloneCarbonPool: true }),
+    null,
+    'standalone Carbon pool must return null rather than mis-gating primary Gemini'
+  );
+  assert.equal(values.resolveAntigravityModelPool('MODEL_PLACEHOLDER_M402', configs), 'claude');
+  assert.equal(values.resolveAntigravityModelPool('MODEL_PLACEHOLDER_M35', configs), 'claude');
+  assert.equal(values.resolveAntigravityModelPool('MODEL_PLACEHOLDER_UNKNOWN', configs), null);
+  assert.equal(values.resolveAntigravityModelPool(null, configs), null);
+
+  // 2. Active-model-aware assessStandbyFailoverReadiness
+  const gEmptyCFull = {
+    id: 'p-gc',
+    name: 'Claude Only Pro',
+    email: 'gc@charlier.dev',
+    planOverride: 'PRO',
+    updatedAt: now,
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '0%',
+      gemini7d: '0%',
+      gemini7dReset: in2h,
+      claudeGpt: '100%',
+      claude7d: '100%',
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const onGemini = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: gEmptyCFull,
+    thresholdPct: 5,
+    activeModelPool: 'gemini',
+    now
+  });
+  assert.equal(onGemini.state, 'waiting');
+  assert.equal(onGemini.hasHeadroomNow, false);
+  assert.equal(onGemini.chipLabel, 'WAIT · G 2h');
+  assert.match(onGemini.detail, /active model is Gemini\. Claude \(100%\) cannot back up a Gemini run/);
+
+  const onClaude = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: gEmptyCFull,
+    thresholdPct: 5,
+    activeModelPool: 'claude',
+    now
+  });
+  assert.equal(onClaude.state, 'partial-claude');
+  assert.equal(onClaude.hasHeadroomNow, true);
+  assert.equal(onClaude.chipLabel, 'C ONLY');
+  assert.match(onClaude.detail, /Ready for Claude \(100%\)\. Gemini is 0% \(resets in 2h\)/);
+
+  const onNullOffline = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: gEmptyCFull,
+    thresholdPct: 5,
+    activeModelPool: null,
+    now
+  });
+  assert.equal(onNullOffline.state, 'partial-claude');
+  assert.equal(onNullOffline.hasHeadroomNow, true);
+
+  // Missing telemetry specifically for the active pool requires refresh (CHECK)
+  const onlyGeminiCached = {
+    id: 'p-gonly-tel',
+    name: 'Partial Telemetry Pro',
+    email: 'pt@charlier.dev',
+    planOverride: 'PRO',
+    updatedAt: now,
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '100%',
+      gemini7d: '100%',
+      claudeGpt: '--',
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const missingClaudeRes = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: onlyGeminiCached,
+    thresholdPct: 5,
+    activeModelPool: 'claude',
+    now
+  });
+  assert.equal(missingClaudeRes.state, 'unknown');
+  assert.equal(missingClaudeRes.hasHeadroomNow, false);
+  assert.match(missingClaudeRes.detail, /verify Claude quota/);
+
+  // Both pools depleted on active='claude' uses Claude's reset ETA (4d), not Gemini's (2h)
+  const bothEmpty = {
+    id: 'p-both-empty',
+    name: 'Both Empty',
+    email: 'be@charlier.dev',
+    planOverride: 'PRO',
+    updatedAt: now,
+    cachedQuota: {
+      plan: 'PRO',
+      gemini: '0%',
+      gemini7d: '0%',
+      gemini7dReset: in2h,
+      claudeGpt: '0%',
+      claude7d: '0%',
+      claude7dReset: in4d,
+      argon: '--',
+      updatedAt: now
+    }
+  };
+  const bothEmptyClaude = values.assessStandbyFailoverReadiness({
+    provider: 'antigravity',
+    candidate: bothEmpty,
+    thresholdPct: 5,
+    activeModelPool: 'claude',
+    now
+  });
+  assert.equal(bothEmptyClaude.chipLabel, 'WAIT · 4d');
+
+  // 3. Antigravity Hover Matrix respects activeModelPoolOverride (#1 · C on Claude vs #1 wait on Gemini)
+  const agySvc = new quota.QuotaService();
+  const proActive = {
+    id: 'p-act',
+    name: 'Active Pro',
+    email: 'act@charlier.dev',
+    planOverride: 'PRO',
+    updatedAt: now,
+    cachedQuota: { plan: 'PRO', gemini: '80%', claudeGpt: '80%', argon: '--', updatedAt: now }
+  };
+  const hoverOnGemini = agySvc.buildAccountsHoverTooltip(
+    [proActive, gEmptyCFull],
+    'p-act',
+    'act@charlier.dev',
+    { email: 'act@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now },
+    new Set(),
+    { enabled: true, queue: ['p-gc'] },
+    5
+  ).value;
+  assert.match(hoverOnGemini, /Claude&nbsp;Only&nbsp;Pro[^\n]*\$\(clock\)&nbsp;#1&nbsp;wait/);
+
+  const hoverOnClaude = agySvc.buildAccountsHoverTooltip(
+    [proActive, gEmptyCFull],
+    'p-act',
+    'act@charlier.dev',
+    { email: 'act@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now },
+    new Set(),
+    { enabled: true, queue: ['p-gc'] },
+    5,
+    'claude'
+  ).value;
+  assert.match(hoverOnClaude, /Claude&nbsp;Only&nbsp;Pro[^\n]*#1&nbsp;·&nbsp;C/);
+
+  // 4. Audit fixes: legacy promoted single-window Codex codex5hResetAtMs ETA + fresh 7d-capped 5h rollover suppression
+  const promotedSingleWin = values.assessStandbyFailoverReadiness({
+    provider: 'codex',
+    candidate: {
+      id: 'cx-leg7',
+      name: 'Legacy 7d',
+      email: 'leg7@daspry.dev',
+      authMode: 'chatgpt',
+      planOverride: 'FREE',
+      updatedAt: now,
+      cachedQuota: {
+        plan: 'FREE',
+        gemini: '--',
+        claudeGpt: '--',
+        argon: '--',
+        codex5h: '0%',
+        codex5hWindowMins: 10080,
+        codex5hResetAtMs: now + 3 * 3600_000,
+        updatedAt: now
+      }
+    },
+    thresholdPct: 5,
+    now
+  });
+  assert.equal(promotedSingleWin.chipLabel, 'WAIT · 3h', 'promoted single-window codex5hResetAtMs must populate WAIT ETA');
+
+  assert.equal(
+    values.hasUnconfirmedExpiredReset(
+      'codex',
+      codex.healExpiredCodexMetric({
+        plan: 'PLUS',
+        gemini: '0%',
+        claudeGpt: '0%',
+        argon: '--',
+        codex5h: '0%',
+        codex5hResetAtMs: now - 10_000,
+        codex7d: '0%',
+        codex7dResetAtMs: now + 4 * 86400_000,
+        updatedAt: now - 20_000
+      }),
+      now,
+      { thresholdPct: 5 }
+    ),
+    false,
+    'freshly confirmed 7d-capped Codex account stays confirmed depleted even after 5h reset passes'
+  );
+
+  assert.equal(
+    values.hasUnconfirmedExpiredReset(
+      'antigravity',
+      {
+        plan: 'PRO',
+        gemini: '0%',
+        gemini5h: '0%',
+        gemini5hReset: new Date(now - 10_000).toISOString(),
+        gemini7d: '0%',
+        gemini7dReset: new Date(now + 4 * 86400_000).toISOString(),
+        claudeGpt: '90%',
+        argon: '--',
+        updatedAt: now - 20_000
+      },
+      now,
+      { thresholdPct: 5, triggeredPoolKey: 'gemini', plan: 'PRO' }
+    ),
+    false,
+    'freshly confirmed 7d-capped Antigravity pool stays confirmed depleted even after 5h reset passes'
+  );
+});
+
+test('v0.4.1 Holistic Audit E2E Simulations: cacheEpoch races, standalone Carbon clear, unidentified Codex isolation, window_minutes, 7d-end preservation, resetless 0% recovery, and Hero UNKNOWN omission', async () => {
+  const now = Date.now();
+
+  // 1. QuotaService.refreshActiveModelPoolFast:
+  //    1a) Cross-account cacheEpoch race: Account A's slow RPC must NEVER stamp B's fresh cachedSummary
+  const qsRace = new quota.QuotaService();
+  const mockDaemon = { httpPort: 9999, csrfToken: 'tok' };
+  qsRace.findActiveDaemon = () => mockDaemon;
+  qsRace.resolveLocalWindowDaemonAsync = async () => mockDaemon;
+  qsRace.cachedSummary = { email: 'a@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now };
+  qsRace.cachedClientModelConfigs = [
+    { label: 'Gemini Neon (XHigh)', modelOrAlias: { model: 'M_GEM' } },
+    { label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'M_CLAUDE' } },
+    { label: 'Gemini 4 Carbon', modelOrAlias: { model: 'M_CARB' } }
+  ];
+  let resolveSlowState;
+  qsRace.fetchLiveStateForDaemon = () =>
+    new Promise((resolve) => {
+      resolveSlowState = resolve;
+    });
+  const inFlightA = qsRace.refreshActiveModelPoolFast(500);
+  await new Promise((r) => setTimeout(r, 0));
+  // Mid-flight account switch A -> B
+  qsRace.invalidate();
+  qsRace.cachedSummary = { email: 'b@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'gemini', fetchedAt: now + 10 };
+  resolveSlowState({ appState: { lastSelectedAgentModel: 'M_CLAUDE' } });
+  const raceResult = await inFlightA;
+  assert.equal(raceResult, null, 'stale-epoch refreshActiveModelPoolFast must bail out');
+  assert.equal(qsRace.getCachedSummary()?.activeModelPool, 'gemini', 'Account A RPC must never overwrite Account B activeModelPool');
+
+  //    1b) Switching to a standalone Carbon / unmapped model clears stale sticky 'claude' to null
+  qsRace.cachedClientModelConfigs = [
+    { label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'M_CLAUDE' } },
+    { label: 'Gemini 4 Carbon', modelOrAlias: { model: 'M_CARB' } }
+  ];
+  qsRace.cachedHasStandaloneCarbonPool = true;
+  qsRace.cachedSummary = { email: 'b@charlier.dev', planTier: 'PRO', groups: [], activeModelPool: 'claude', fetchedAt: now + 20 };
+  qsRace.fetchLiveStateForDaemon = async () => ({ appState: { lastSelectedAgentModel: 'M_CARB' } });
+  const clearedPool = await qsRace.refreshActiveModelPoolFast(200);
+  assert.equal(clearedPool, null, 'standalone Carbon selection must return null');
+  assert.equal(qsRace.getCachedSummary()?.activeModelPool, null, 'stale activeModelPool must clear to null instead of sticking on claude');
+
+  //    1c) fetchFromDaemon transient GetUserStatus timeout preserves cachedClientModelConfigs AND respects cacheEpoch
+  qsRace.cachedHasStandaloneCarbonPool = false;
+  qsRace.cachedClientModelConfigs = [{ label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'M_CLAUDE' } }];
+  qsRace.queryDaemonRpcWithMeta = async (_d, rpcPath) => {
+    if (rpcPath.includes('GetUserStatus')) return { status: 0, data: null };
+    return {
+      status: 200,
+      data: { response: { groups: [{ displayName: 'Claude & GPT', buckets: [{ remainingFraction: 0.8 }] }] } }
+    };
+  };
+  qsRace.fetchLiveStateForDaemon = async () => ({ appState: { lastSelectedAgentModel: 'M_CLAUDE' } });
+  const transientSummary = await qsRace.getQuotaSummary(true);
+  assert.equal(transientSummary?.activeModelPool, 'claude', 'transient GetUserStatus timeout must reuse cachedClientModelConfigs');
+
+  // 2. QuotaService.refreshInactiveProfile clears stale resetless gemini7d='0%' once live models return > 0%
+  const qsInactive = new quota.QuotaService();
+  qsInactive.mintAccessTokenFromRefresh = async () => ({ accessToken: 'tok', ok: true });
+  qsInactive.getAICodeJson = async () => ({ status: 200, data: { licenses: [] } });
+  const in3h = new Date(now + 3 * 3600_000).toISOString();
+  qsInactive.postCloudCodeJson = async (_tok, ep) => {
+    if (ep.includes('loadCodeAssist')) return { status: 200, data: { paidTier: { id: 'g1-pro-tier' } } };
+    if (ep.includes('fetchAvailableModels')) {
+      return { status: 200, data: { models: { 'gemini-4-hydrogen': { quotaInfo: { remainingFraction: 0.5, resetTime: in3h } } } } };
+    }
+    return { status: 200, data: { groups: [] } };
+  };
+  const mockVault = {
+    getProfileAccessToken: () => ({ accessToken: 'tok', expiryMs: now + 3_600_000 }),
+    getProfileRefreshToken: () => 'rt',
+    updateInactiveProfileToken: () => {},
+    updateProfileCachedQuota: () => {},
+    updateProfileAuthHealth: () => true
+  };
+  const recovered = await qsInactive.refreshInactiveProfile(
+    {
+      id: 'p-resetless0',
+      name: 'Resetless Zero',
+      email: 'r0@charlier.dev',
+      updatedAt: now - 60_000,
+      cachedQuota: { plan: 'PRO', gemini: '0%', gemini5h: '0%', gemini7d: '0%', claudeGpt: '80%', argon: '--', updatedAt: now - 60_000 }
+    },
+    mockVault,
+    true
+  );
+  assert.equal(recovered?.gemini5h, '50%');
+  assert.equal(recovered?.gemini, '50%', 'live 50% 5h model quota must clear stale resetless gemini7d=0%');
+
+  // 3. CodexQuotaService.applyLiveRateLimitsPush:
+  //    3a) Unidentified A -> Unidentified B zero-bleed + mismatched cachedSummary cleared
+  const cxSvc = new codex.CodexQuotaService();
+  const anonVaultA = {
+    readDecodedActiveAuth: () => ({ authMode: 'chatgpt', planTier: 'PLUS' }),
+    findMatchingProfile: () => null,
+    updateProfileCachedQuota: () => {},
+    updateProfileAuthHealth: () => {}
+  };
+  cxSvc.applyLiveRateLimitsPush(anonVaultA, {
+    planType: 'plus',
+    primary: { usedPercent: 40 },
+    secondary: { usedPercent: 20 },
+    credits: { hasCredits: true, balance: '$19.00' }
+  });
+  const anonPushB = cxSvc.applyLiveRateLimitsPush(anonVaultA, {
+    planType: 'plus',
+    primary: { usedPercent: 0 },
+    secondary: { usedPercent: 0 }
+  });
+  assert.equal(anonPushB?.codexCreditsBalance, undefined, 'unidentified Account A balance must not bleed into unidentified Account B');
+
+  //    3b) window_minutes: 1440 (24h) + single-window 7d preserving codex7dWindowMins in final <=6h
+  const wkVault = {
+    readDecodedActiveAuth: () => ({ email: 'wk@daspry.dev', accountId: 'acc-wk2', authMode: 'chatgpt', planTier: 'FREE' }),
+    findMatchingProfile: () => null,
+    updateProfileCachedQuota: () => {},
+    updateProfileAuthHealth: () => {}
+  };
+  cxSvc.cachedSummary = { email: 'other@daspry.dev', accountId: 'acc-other', tier: 'PRO', planTier: 'PRO', fetchedAt: now };
+  const dailyPush = cxSvc.applyLiveRateLimitsPush(wkVault, {
+    planType: 'free',
+    primary: { usedPercent: 25, window_minutes: 1440, resetsAt: Math.floor((now + 2 * 3600_000) / 1000) }
+  });
+  assert.equal(dailyPush?.codex7d, '75%', 'window_minutes:1440 with <=6h left must route to codex7d (24h single-window)');
+  assert.equal(dailyPush?.codex7dWindowMins, 1440);
+  assert.equal(dailyPush?.codex5h, '--');
+  assert.equal(cxSvc.cachedSummary, null, 'mismatched cachedSummary from another account must be cleared, not rewritten with B identity');
+
+  // Follow-up push omitting window_minutes in final 2h keeps prev single-window 7d layout
+  const nearEndPush = cxSvc.applyLiveRateLimitsPush(wkVault, {
+    planType: 'free',
+    primary: { usedPercent: 60, resetsAt: Math.floor((now + 2 * 3600_000) / 1000) }
+  });
+  assert.equal(nearEndPush?.codex7d, '40%', 'single-window 24h/7d account must not flap into codex5h in final <=6h');
+  assert.equal(nearEndPush?.codex5h, '--');
+
+  // 4. Codex Hover Hero + unsaved row omit fake PLUS / incl. Code Review when plan is UNKNOWN
+  const unkHover = cxSvc.buildCodexHoverTooltip(
+    [],
+    null,
+    { email: 'unk@daspry.dev', accountId: 'acc-u', authMode: 'chatgpt', hasOAuthCreds: true },
+    { plan: 'UNKNOWN', gemini: '--', claudeGpt: '--', argon: '--', codex5h: '80%', codex7d: '90%', updatedAt: now }
+  ).value;
+  assert.doesNotMatch(unkHover, /PLUS/, 'UNKNOWN unsaved Codex Hero/row must not fabricate a PLUS pill');
+  assert.doesNotMatch(unkHover, /incl\./, 'UNKNOWN unsaved Codex row must not fabricate incl. Code Review');
+
+  // 5. Blast-radius catches:
+  //    5a) Resetless 100% single-window FREE Codex routes to codex7d (not codex5h) in both parseWhamUsagePayload & applyLiveRateLimitsPush
+  const resetlessFreeParsed = cxSvc.parseWhamUsagePayload(
+    { plan_type: 'free', rate_limit: { primary_window: { used_percent: 0 } } },
+    { email: 'f100@daspry.dev', accountId: 'acc-f100', authMode: 'chatgpt', planTier: 'FREE', hasOAuthCreds: true }
+  );
+  assert.equal(resetlessFreeParsed.metric.codex7d, '100%');
+  assert.equal(resetlessFreeParsed.metric.codex5h, '--');
+  const resetlessFreePush = cxSvc.applyLiveRateLimitsPush(
+    {
+      readDecodedActiveAuth: () => ({ email: 'f100@daspry.dev', accountId: 'acc-f100', authMode: 'chatgpt', planTier: 'FREE' }),
+      findMatchingProfile: () => null,
+      updateProfileCachedQuota: () => {},
+      updateProfileAuthHealth: () => {}
+    },
+    { planType: 'free', primary: { usedPercent: 0 } }
+  );
+  assert.equal(resetlessFreePush?.codex7d, '100%');
+  assert.equal(resetlessFreePush?.codex5h, '--');
+
+  //    5b) adoptFresherDiskMetric requires accountId equality on same-email multi-workspace accounts
+  cxSvc.cachedSummary = { email: 'shared@daspry.dev', accountId: 'ws-A', tier: 'PRO', planTier: 'PRO', fetchedAt: now - 5000 };
+  cxSvc.cachedMetric = { plan: 'PRO', gemini: '--', claudeGpt: '--', argon: '--', codex5h: '50%', codex7d: '80%', updatedAt: now - 5000 };
+  cxSvc.cachedMetricAccountKey = 'ws-A';
+  const adoptedDifferentWs = cxSvc.adoptFresherDiskMetric(
+    { plan: 'PRO', gemini: '--', claudeGpt: '--', argon: '--', codex5h: '10%', codex7d: '10%', updatedAt: now },
+    { email: 'shared@daspry.dev', accountId: 'ws-B' }
+  );
+  assert.equal(adoptedDifferentWs, false, 'different accountId with same email must NOT overwrite ws-A cachedMetric');
+
+  //    5c) pickKnownPlan keeps confirmed saved PRO badge in Codex Hover when transient liveMetric has plan=UNKNOWN
+  const savedPro = {
+    id: 'cx-saved-pro',
+    name: 'Saved Pro',
+    email: 'sp@daspry.dev',
+    accountId: 'acc-sp',
+    authMode: 'chatgpt',
+    cachedQuota: { plan: 'PRO', gemini: '--', claudeGpt: '--', argon: '--', codex5h: '80%', codex7d: '80%', updatedAt: now },
+    updatedAt: now
+  };
+  const transientUnknownHover = cxSvc.buildCodexHoverTooltip(
+    [savedPro],
+    'cx-saved-pro',
+    { email: 'sp@daspry.dev', accountId: 'acc-sp', authMode: 'chatgpt', hasOAuthCreds: true },
+    { plan: 'UNKNOWN', gemini: '--', claudeGpt: '--', argon: '--', codex5h: '75%', codex7d: '80%', updatedAt: now }
+  ).value;
+  assert.match(transientUnknownHover, /\*\*Saved&nbsp;Pro\*\*[^\n]*PRO/, 'transient UNKNOWN liveMetric must keep confirmed cached PRO badge');
+});
+
+test('v0.4.1 Paranoid Audit Hardening: strict 403/400 auth, cross-process RTR lock, resetless gemini7d > prev clear, expired Codex push guard, API-key cache clear, and Hover UNKNOWN omission', async () => {
+  const now = Date.now();
+  const fs = nodeRequire('fs');
+  const os = nodeRequire('os');
+  const path = nodeRequire('path');
+
+  // 1. Strict explicit-code 403/400 auth classification (bare WAF/proxy 403 and bare 400 stay transient!)
+  assert.equal(codex.classifyCodexAuthFailure(null, { statusCode: 400, code: 'bad_request', message: 'malformed' }), null);
+  assert.equal(codex.classifyCodexAuthFailure(null, { statusCode: 400, code: 'invalid_grant', message: 'revoked' })?.authStatus, 'revoked');
+  assert.equal(codex.classifyCodexAuthFailure(null, { statusCode: 400, code: 'refresh_token_expired', message: 'Refresh token expired' })?.authStatus, 'revoked');
+  assert.equal(codex.classifyCodexAuthFailure({ statusCode: 403, code: 'cf_waf', detailMessage: 'Forbidden by firewall' }, null), null);
+  assert.equal(codex.classifyCodexAuthFailure({ statusCode: 403, code: 'deactivated_workspace', detailMessage: 'Workspace deactivated' }, null)?.authStatus, 'revoked');
+
+  // 2. Antigravity refreshInactiveProfile clears stale resetless gemini7d='20%' when live fetchAvailableModels returns '80%'
+  const qs7d = new quota.QuotaService();
+  qs7d.mintAccessTokenFromRefresh = async () => ({ ok: true, access_token: 'tok', expires_in: 3600 });
+  qs7d.getAICodeJson = async () => ({ status: 200, data: { licenses: [] } });
+  const in3h = new Date(now + 3 * 3600_000).toISOString();
+  qs7d.postCloudCodeJson = async (_tok, ep) => {
+    if (ep.includes('loadCodeAssist')) return { status: 200, data: { paidTier: { id: 'g1-pro-tier' } } };
+    if (ep.includes('fetchAvailableModels')) {
+      return { status: 200, data: { models: { 'gemini-4-hydrogen': { quotaInfo: { remainingFraction: 0.8, resetTime: in3h } } } } };
+    }
+    return { status: 200, data: { groups: [] } };
+  };
+  let savedMetric = null;
+  const mockVault = {
+    getProfileRefreshToken: () => 'rt-1',
+    updateInactiveProfileToken: () => {},
+    updateProfileAuthHealth: () => {},
+    updateProfileCachedQuota: (_id, m) => { savedMetric = m; }
+  };
+  const staleProfile = {
+    id: 'p-stale-7d',
+    name: 'Stale 7d',
+    email: 'stale@charlier.dev',
+    updatedAt: now - 120_000,
+    cachedQuota: { plan: 'PRO', gemini: '20%', gemini5h: '100%', gemini7d: '20%', claudeGpt: '100%', argon: '--', updatedAt: now - 120_000 }
+  };
+  const updated = await qs7d.refreshInactiveProfile(staleProfile, mockVault, true);
+  assert.equal(updated?.gemini, '80%', 'live 80% 5h must clear lower stale resetless gemini7d (20%)');
+  assert.equal(updated?.gemini7d, undefined);
+
+  // 2b. Disk cachedQuota.updatedAt multi-window dedupe skips non-forced refresh within 45s
+  let mintCount = 0;
+  qs7d.mintAccessTokenFromRefresh = async () => { mintCount++; return { ok: true, access_token: 'tok2', expires_in: 3600 }; };
+  const freshDiskProfile = {
+    id: 'p-fresh-disk',
+    name: 'Fresh Disk',
+    email: 'fresh@charlier.dev',
+    updatedAt: now - 5_000,
+    cachedQuota: { plan: 'PRO', gemini: '95%', gemini5h: '95%', gemini7d: '95%', claudeGpt: '90%', argon: '--', updatedAt: now - 5_000 }
+  };
+  const skipped = await qs7d.refreshInactiveProfile(freshDiskProfile, mockVault, false);
+  assert.equal(skipped?.gemini, '95%');
+  assert.equal(mintCount, 0, 'fresh disk cachedQuota.updatedAt (<45s) must skip redundant multi-window HTTPS call');
+
+  // 3. Codex applyLiveRateLimitsPush must NEVER inherit an already-expired prev resetAtMs onto a fresh <100% push
+  const cxSvc = new codex.CodexQuotaService();
+  cxSvc.cachedSummary = { email: 'cx@charlier.dev', accountId: 'acc-exp', tier: 'PLUS', planTier: 'PLUS', fetchedAt: now - 60_000 };
+  cxSvc.cachedMetric = {
+    plan: 'PLUS', gemini: '--', claudeGpt: '--', argon: '--',
+    codex5h: '0%', codex5hResetAtMs: now - 10_000, codex5hWindowMins: 300,
+    codex7d: '80%', codex7dResetAtMs: now + 3 * 86_400_000, codex7dWindowMins: 10080,
+    updatedAt: now - 60_000
+  };
+  cxSvc.cachedMetricAccountKey = 'acc-exp';
+  const freshPush = cxSvc.applyLiveRateLimitsPush(
+    {
+      readDecodedActiveAuth: () => ({ email: 'cx@charlier.dev', accountId: 'acc-exp', authMode: 'chatgpt', planTier: 'PLUS' }),
+      getLiveSessionInfo: () => ({ email: 'cx@charlier.dev', accountId: 'acc-exp', authMode: 'chatgpt', hasOAuthCreds: true }),
+      findMatchingProfile: () => null,
+      updateProfileCachedQuota: () => {},
+      updateProfileAuthHealth: () => {}
+    },
+    { planType: 'plus', primary: { usedPercent: 10 }, secondary: { usedPercent: 20 } }
+  );
+  assert.equal(freshPush?.codex5h, '90%');
+  assert.equal(freshPush?.codex5hResetAtMs, undefined, 'expired prev codex5hResetAtMs must NOT be inherited onto fresh 90% push');
+  const healed = codex.healExpiredCodexMetric(freshPush, now + 1000);
+  assert.equal(healed?.codex5h, '90%', 'healing must keep real 90% usage instead of falsely promoting to 100%');
+
+  // 4. Codex getActiveQuotaSummary clears stale cache on API Key switch + getCachedMetricForIdentity blocks cross-account bleed
+  const mismatch = cxSvc.getCachedMetricForIdentity({ accountId: 'acc-other', email: 'other@charlier.dev', authMode: 'chatgpt' });
+  assert.equal(mismatch, null, 'getCachedMetricForIdentity must reject mismatched account');
+  const apiKeyMismatch = cxSvc.getCachedMetricForIdentity({ accountId: 'acc-exp', email: 'sk-proj...1234', authMode: 'apikey' });
+  assert.equal(apiKeyMismatch, null, 'getCachedMetricForIdentity must reject apikey sessions');
+  await cxSvc.getActiveQuotaSummary({ readDecodedActiveAuth: () => ({ authMode: 'apikey', email: 'sk-proj...1234', accountId: 'apikey:123' }) }, false);
+  assert.equal(cxSvc.getCachedMetric(), null, 'switching to API key must clear stale ChatGPT cachedMetric');
+
+  // 5. Cross-process RTR lock: executeCodexOAuthTokenRefresh re-reads vault auth.json rotated by sibling window
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'charlier-rtr-lock-'));
+  try {
+    const jwtPayload = Buffer.from(JSON.stringify({
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acc-rtr-test', chatgpt_plan_type: 'plus' },
+      'https://api.openai.com/profile': { email: 'rtr@charlier.dev' },
+      exp: Math.floor(Date.now() / 1000) + 3600
+    })).toString('base64url');
+    const oldAt = `hdr.${jwtPayload}.oldsig`;
+    const newAt = `hdr.${jwtPayload}.newsig`;
+    const oldAuth = { tokens: { access_token: oldAt, refresh_token: 'rt-old' } };
+    const rotatedAuth = { tokens: { access_token: newAt, refresh_token: 'rt-new' } };
+    fs.writeFileSync(path.join(tmpDir, 'auth.json'), JSON.stringify(rotatedAuth), 'utf8');
+    const reused = await cxSvc.executeCodexOAuthTokenRefresh(oldAuth, tmpDir, false);
+    assert.equal(reused?.accessToken, newAt, 'after acquiring cross-process RTR lock, must reuse sibling-rotated token from disk without hitting /oauth/token');
+    assert.equal(reused?.refreshToken, 'rt-new');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 6. Antigravity Hover Hero omits fake FREE/UNKNOWN pill when plan is unknown + Codex Hover renders clean OpenAI API Key
+  const agyHoverUnk = new quota.QuotaService().buildAccountsHoverTooltip(
+    [{ id: 'p-unv', name: 'Newbie', email: 'newbie@charlier.dev', authStatus: 'unverified', updatedAt: now }],
+    'p-unv',
+    'newbie@charlier.dev',
+    { email: 'newbie@charlier.dev', planTier: 'UNKNOWN', authStatus: 'unverified', groups: [], fetchedAt: now }
+  ).value;
+  assert.doesNotMatch(agyHoverUnk, />\s*&nbsp;\*\*(?:FREE|UNKNOWN)\*\*&nbsp;\s*</, 'Antigravity Hover Hero must omit bogus FREE/UNKNOWN plan pill');
+  const cxApiKeyHover = cxSvc.buildCodexHoverTooltip(
+    [],
+    null,
+    null,
+    { email: 'sk-proj...1234', accountId: 'apikey:abc', authMode: 'apikey', planTier: 'API_KEY', hasOAuthCreds: true }
+  ).value;
+  assert.match(cxApiKeyHover, /\*\*OpenAI&nbsp;API&nbsp;Key\*\*/, 'Unsaved Codex API Key hover must show OpenAI API Key title instead of repeating masked key');
 });

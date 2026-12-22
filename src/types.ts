@@ -129,6 +129,8 @@ export interface QuotaGroup {
   buckets: QuotaBucket[];
 }
 
+export type AntigravityModelPool = 'gemini' | 'claude';
+
 export interface QuotaSummary {
   email?: string;
   accountId?: string;
@@ -149,6 +151,8 @@ export interface QuotaSummary {
   planTier: UserPlanTier;
   groups: QuotaGroup[];
   hasArgonGroup: boolean;
+  activeModelPool?: AntigravityModelPool | null;
+  defaultModelPool?: AntigravityModelPool | null;
   resetCredits?: number;
   creditsBalance?: string;
   authStatus?: AuthHealthStatus;

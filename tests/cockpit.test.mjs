@@ -615,14 +615,25 @@ test('cockpit renders Relay Rail (collapsed OFF, armed chips, CLI shared-quota /
   const soloHtml = html(state('antigravity', [proActive], 'a-pro', 'saved'));
   assert.doesNotMatch(soloHtml, /data-card-key="relay-rail"/);
 
-  // 2. Quiet collapsed strip when OFF and empty; + Relay rendered ONLY on eligible Paid card (not Free or unverified)
+  // 2. Quiet collapsed strip when OFF and empty; + Relay rendered on eligible Paid card, hidden on tier mismatch,
+  //    and greyed-out disabled with tooltip on matching-tier VERIFY NEEDED card
   const collapsedHtml = html(
     state('antigravity', [proActive, ultraStandby, freeStandby, unverifiedStandby], 'a-pro', 'saved')
   );
+  const cardSlice = (doc, cardId) => {
+    const start = doc.indexOf(`data-card-key="${cardId}"`);
+    assert.ok(start >= 0, `card ${cardId} must exist`);
+    const next = doc.indexOf('<div class="account-card', start + 20);
+    return next >= 0 ? doc.slice(start, next) : doc.slice(start);
+  };
   assert.match(collapsedHtml, /class="relay-rail is-collapsed" data-card-key="relay-rail"/);
-  assert.match(collapsedHtml, /data-card-key="a-ultra"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"[\s\S]*?\+ Relay/);
-  assert.doesNotMatch(collapsedHtml, /data-card-key="a-free"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"/);
-  assert.doesNotMatch(collapsedHtml, /data-card-key="a-unv"[\s\S]*?data-action="TOGGLE_FAILOVER_PROFILE"/);
+  assert.match(cardSlice(collapsedHtml, 'a-ultra'), /class="btn-relay"[^>]*data-action="TOGGLE_FAILOVER_PROFILE"[^>]*>\+ Relay/);
+  assert.doesNotMatch(cardSlice(collapsedHtml, 'a-free'), /data-action="TOGGLE_FAILOVER_PROFILE"/, 'tier-incompatible Free standby must hide + Relay');
+  assert.match(
+    cardSlice(collapsedHtml, 'a-unv'),
+    /class="btn-relay is-disabled"[^>]*data-action="TOGGLE_FAILOVER_PROFILE"[^>]*aria-disabled="true"[^>]*title="Verify this account before using it on the Relay Rail\."/,
+    'matching-tier VERIFY NEEDED standby must show greyed-out + Relay with tooltip'
+  );
 
   // 3. Armed Antigravity rail with CLI CLAIMED standby shows ARMED, #1 chip, CLI badge, and shared-quota cue
   const agyArmedState = state('antigravity', [proActive, ultraStandby, freeStandby], 'a-pro', 'saved');
@@ -951,4 +962,239 @@ test('Cockpit renders cap-window dial subtitles (7d cap / 5h cap), labeled Free 
   const multiSibHtml = html(multiSibFrame);
   assert.match(multiSibHtml, /<strong>Autopilot queued<\/strong> -> Charlier Free after 2 other windows finish/);
   assert.match(multiSibHtml, />Cut All Now<\/button>/);
+});
+
+test('Cockpit Relay renders WAITING rail + WAIT chips for depleted standbys, G ONLY / C ONLY partial cues, greyed-out matching-tier blocks, and omits fake UNKNOWN plan badges', () => {
+  const now = Date.now();
+  const in90m = new Date(now + 90 * 60_000).toISOString();
+  const in2d = new Date(now + 48 * 3600_000).toISOString();
+  const cardSlice = (doc, cardId) => {
+    const start = doc.indexOf(`data-card-key="${cardId}"`);
+    assert.ok(start >= 0, `card ${cardId} must exist`);
+    const next = doc.indexOf('<div class="account-card', start + 20);
+    return next >= 0 ? doc.slice(start, next) : doc.slice(start);
+  };
+
+  // 1. Antigravity Paid deck: depleted 7d-only Ultra, partial G-only Pro, unknown-quota Pro,
+  //    unknown-plan standby, FREE+unverified (tier mismatch -> hidden), PRO+revoked (matching tier -> disabled)
+  const agyActive = {
+    ...profile('a-act', 'antigravity'),
+    name: 'Active Pro',
+    planOverride: 'PRO',
+    cachedQuota: { plan: 'PRO', gemini: '95%', gemini5h: '95%', gemini7d: '95%', claudeGpt: '90%', claude5h: '90%', claude7d: '90%', argon: '--', updatedAt: now }
+  };
+  const agyDepleted7dOnly = {
+    ...profile('a-dep', 'antigravity'),
+    name: 'Empty Ultra',
+    planOverride: 'ULTRA',
+    cachedQuota: { plan: 'ULTRA', gemini: '0%', gemini7d: '0%', gemini7dReset: in90m, claudeGpt: '0%', claude7d: '0%', claude7dReset: in2d, argon: '--', updatedAt: now }
+  };
+  const agyPartialG = {
+    ...profile('a-gonly', 'antigravity'),
+    name: 'Gemini Only Pro',
+    planOverride: 'PRO',
+    cachedQuota: { plan: 'PRO', gemini: '100%', gemini5h: '100%', gemini7d: '100%', claudeGpt: '0%', claude5h: '0%', claude5hReset: in90m, claude7d: '80%', argon: '--', updatedAt: now }
+  };
+  const agyNoQuota = {
+    ...profile('a-nodata', 'antigravity'),
+    name: 'Fresh Pro',
+    planOverride: 'PRO',
+    cachedQuota: undefined
+  };
+  const agyUnknownPlan = {
+    ...profile('a-unk', 'antigravity'),
+    name: 'Unknown Account',
+    planOverride: undefined,
+    cachedQuota: undefined
+  };
+  const agyFreeUnverified = {
+    ...profile('a-free-unv', 'antigravity'),
+    name: 'Free Unverified',
+    authStatus: 'unverified',
+    planOverride: 'FREE',
+    cachedQuota: { plan: 'FREE', gemini: '--', claudeGpt: '--', argon: '--', updatedAt: now }
+  };
+  const agyProRevoked = {
+    ...profile('a-pro-rev', 'antigravity'),
+    name: 'Pro Revoked',
+    authStatus: 'revoked',
+    planOverride: 'PRO',
+    cachedQuota: { plan: 'PRO', gemini: '90%', claudeGpt: '90%', argon: '--', updatedAt: now }
+  };
+
+  // Queue ONLY depleted + unknown-quota standbys -> rail must stay WAITING (never green ARMED!)
+  const waitingSt = state(
+    'antigravity',
+    [agyActive, agyDepleted7dOnly, agyPartialG, agyNoQuota, agyUnknownPlan, agyFreeUnverified, agyProRevoked],
+    'a-act',
+    'saved'
+  );
+  waitingSt.antigravity.failoverEnabled = true;
+  waitingSt.antigravity.failoverQueue = ['a-dep', 'a-nodata'];
+  waitingSt.antigravity.failoverThresholdPct = 5;
+  const waitingHtml = html(waitingSt);
+
+  assert.match(waitingHtml, /class="relay-rail is-paused" data-card-key="relay-rail"/, '0 ready chips must NOT style rail is-armed');
+  assert.match(waitingHtml, /class="relay-status-pill is-waiting"[^>]*>WAITING</);
+  assert.match(waitingHtml, /Waiting on queued backup quota to recover/);
+  assert.match(waitingHtml, /data-card-key="relay-chip-a-dep"[\s\S]*?WAIT · 1h 30m/);
+  assert.match(waitingHtml, /data-card-key="relay-chip-a-nodata"[\s\S]*?relay-chip-note is-check[^>]*>CHECK</);
+  assert.match(cardSlice(waitingHtml, 'a-dep'), /btn-relay is-queued is-paused[^>]*>#1 · Wait</);
+  assert.match(cardSlice(waitingHtml, 'a-gonly'), /btn-relay is-partial"[^>]*title="Ready for Gemini \(100%\), waiting on Claude \(0%, resets in 1h 30m\)\."/);
+  assert.match(cardSlice(waitingHtml, 'a-unk'), /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*Refresh limits to confirm/);
+  assert.doesNotMatch(cardSlice(waitingHtml, 'a-unk'), /class="plan-badge/, 'UNKNOWN plan card must NOT show a fake FREE badge');
+  assert.doesNotMatch(cardSlice(waitingHtml, 'a-free-unv'), /data-action="TOGGLE_FAILOVER_PROFILE"/, 'tier-mismatched FREE + VERIFY NEEDED card under PRO Hero must stay hidden');
+  assert.match(cardSlice(waitingHtml, 'a-pro-rev'), /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*Re-authenticate/);
+
+  // Queue partial G-only standby -> rail flips to ARMED with G ONLY chip and #1 · G card button
+  const partialSt = state('antigravity', [agyActive, agyPartialG, agyDepleted7dOnly, agyNoQuota], 'a-act', 'saved');
+  partialSt.antigravity.failoverEnabled = true;
+  partialSt.antigravity.failoverQueue = ['a-gonly'];
+  const partialHtml = html(partialSt);
+  assert.match(partialHtml, /class="relay-rail is-armed" data-card-key="relay-rail"/);
+  assert.match(partialHtml, /relay-status-pill is-armed">ARMED</);
+  assert.match(partialHtml, /data-card-key="relay-chip-a-gonly"[\s\S]*?G ONLY/);
+  assert.match(cardSlice(partialHtml, 'a-gonly'), /btn-relay is-queued is-partial[^>]*>#1 · G</);
+  assert.match(
+    cardSlice(partialHtml, 'a-dep'),
+    /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*title="Currently Gemini 0% \(1h 30m\), Claude 0% \(2d\) - available for Relay once quota recovers\."/
+  );
+  assert.match(
+    cardSlice(partialHtml, 'a-nodata'),
+    /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*title="Refresh limits to verify quota before adding to Relay Rail\."/
+  );
+
+  // 1b. Active-model-aware matching (zero Claude <-> Gemini swaps):
+  //     - activeModelPool='gemini' + standby G 100% / C 0% -> clickable partial (G ONLY), rail ARMED
+  //     - activeModelPool='claude' + SAME standby G 100% / C 0% -> unqueued greyed out; queued dims WAIT · C 1h 30m & rail WAITING
+  const agyOnGemini = state('antigravity', [agyActive, agyPartialG], 'a-act', 'saved');
+  agyOnGemini.antigravity.activeModelPool = 'gemini';
+  const agyOnGeminiHtml = html(agyOnGemini);
+  assert.match(
+    cardSlice(agyOnGeminiHtml, 'a-gonly'),
+    /btn-relay is-partial"[^>]*title="Ready for Gemini \(100%\)\. Claude is 0% \(resets in 1h 30m\) if you switch models later\."/
+  );
+
+  const agyOnClaudeUnqueued = state('antigravity', [agyActive, agyPartialG], 'a-act', 'saved');
+  agyOnClaudeUnqueued.antigravity.activeModelPool = 'claude';
+  const agyOnClaudeUnqueuedHtml = html(agyOnClaudeUnqueued);
+  assert.match(
+    cardSlice(agyOnClaudeUnqueuedHtml, 'a-gonly'),
+    /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*title="Claude is 0% \(resets in 1h 30m\) - active model is Claude\. Gemini \(100%\) cannot back up a Claude run\."/
+  );
+
+  const agyOnClaudeQueued = state('antigravity', [agyActive, agyPartialG], 'a-act', 'saved');
+  agyOnClaudeQueued.antigravity.activeModelPool = 'claude';
+  agyOnClaudeQueued.antigravity.failoverEnabled = true;
+  agyOnClaudeQueued.antigravity.failoverQueue = ['a-gonly'];
+  const agyOnClaudeQueuedHtml = html(agyOnClaudeQueued);
+  assert.match(agyOnClaudeQueuedHtml, /class="relay-rail is-paused" data-card-key="relay-rail"/);
+  assert.match(agyOnClaudeQueuedHtml, /class="relay-status-pill is-waiting"[^>]*>WAITING</);
+  assert.match(agyOnClaudeQueuedHtml, /data-card-key="relay-chip-a-gonly"[\s\S]*?WAIT · C 1h 30m/);
+  assert.match(cardSlice(agyOnClaudeQueuedHtml, 'a-gonly'), /btn-relay is-queued is-paused[^>]*>#1 · Wait</);
+
+  // 1c. Active FREE always enforces Gemini pool even if a stale 'claude' activeModelPool lingered
+  const agyFreeAct = {
+    ...profile('a-free-act', 'antigravity'),
+    name: 'Active Free',
+    planOverride: 'FREE',
+    cachedQuota: { plan: 'FREE', gemini: '90%', claudeGpt: '--', argon: '--', updatedAt: now }
+  };
+  const agyProCOnly = {
+    ...profile('a-pro-conly', 'antigravity'),
+    name: 'Claude Only Pro',
+    planOverride: 'PRO',
+    cachedQuota: { plan: 'PRO', gemini: '0%', gemini7d: '0%', gemini7dReset: in90m, claudeGpt: '100%', claude7d: '100%', argon: '--', updatedAt: now }
+  };
+  const freeWithStaleClaude = state('antigravity', [agyFreeAct, agyProCOnly], 'a-free-act', 'saved');
+  freeWithStaleClaude.antigravity.activeModelPool = 'claude';
+  const freeWithStaleClaudeHtml = html(freeWithStaleClaude);
+  assert.match(
+    cardSlice(freeWithStaleClaudeHtml, 'a-pro-conly'),
+    /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*active model is Gemini\. Claude \(100%\) cannot back up a Gemini run\./
+  );
+
+  // 2. Codex single-window 7d-only depleted standby, CLI CLAIMED disabled button, and UNKNOWN plan badge omission
+  const cxAct = {
+    ...profile('c-act', 'codex'),
+    planOverride: 'PLUS',
+    authMode: 'chatgpt',
+    cachedQuota: { plan: 'PLUS', codex5h: '80%', codex7d: '90%', updatedAt: now }
+  };
+  const cxDep7d = {
+    ...profile('c-dep7', 'codex'),
+    name: 'Weekly Empty',
+    planOverride: 'PRO',
+    authMode: 'chatgpt',
+    cachedQuota: { plan: 'PRO', codex5h: '--', codex7d: '0%', codex7dResetAtMs: now + 3 * 3600_000, codex7dWindowMins: 10080, updatedAt: now }
+  };
+  const cxCli = {
+    ...profile('c-cli2', 'codex'),
+    name: 'CLI Pro',
+    planOverride: 'PRO',
+    authMode: 'chatgpt',
+    cachedQuota: { plan: 'PRO', codex5h: '90%', codex7d: '90%', updatedAt: now }
+  };
+  const cxUnk = {
+    ...profile('c-unk', 'codex'),
+    name: 'Unfetched Codex',
+    planOverride: undefined,
+    authMode: 'chatgpt',
+    cachedQuota: undefined
+  };
+  const cxSt = state('codex', [cxAct, cxDep7d, cxCli, cxUnk], 'c-act', 'saved');
+  cxSt.codex.claimedProfileIds = ['c-cli2'];
+  cxSt.codex.failoverEnabled = true;
+  cxSt.codex.failoverQueue = ['c-dep7'];
+  const cxHtml = html(cxSt);
+  assert.match(cxHtml, /class="relay-status-pill is-waiting"[^>]*>WAITING</);
+  assert.match(cxHtml, /data-card-key="relay-chip-c-dep7"[\s\S]*?WAIT · 3h/);
+  assert.match(cardSlice(cxHtml, 'c-cli2'), /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*Refresh Token Rotation/);
+  assert.match(cardSlice(cxHtml, 'c-unk'), /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*Refresh limits to confirm/);
+  assert.doesNotMatch(cardSlice(cxHtml, 'c-unk'), /class="plan-badge/, 'UNKNOWN Codex card must NOT show a fake PLUS badge');
+
+  // Unqueued depleted Codex standby is strictly greyed out with reset tooltip
+  const cxUnqueuedDepSt = state('codex', [cxAct, cxDep7d], 'c-act', 'saved');
+  const cxUnqueuedDepHtml = html(cxUnqueuedDepSt);
+  assert.match(
+    cardSlice(cxUnqueuedDepHtml, 'c-dep7'),
+    /btn-relay is-disabled"[^>]*aria-disabled="true"[^>]*title="Currently 0% \(resets in 3h\) - available for Relay once quota recovers\."/
+  );
+
+  // 3. CSS includes Relay disabled, partial, waiting status pill, and check chip rules
+  const fs = nodeRequire('fs');
+  const css = fs.readFileSync('media/cockpit.css', 'utf8');
+  assert.match(css, /\.btn-relay\.is-disabled/);
+  assert.match(css, /\.btn-relay\.is-partial/);
+  assert.match(css, /\.relay-status-pill\.is-waiting/);
+  assert.match(css, /\.relay-chip-note\.is-check/);
+
+  // 4. Blast-radius catches: CHECK-only rail info copy & pickKnownPlan Hero preservation under transient UNKNOWN liveMetrics
+  const checkOnlySt = state('antigravity', [agyActive, agyNoQuota], 'a-act', 'saved');
+  checkOnlySt.antigravity.failoverEnabled = true;
+  checkOnlySt.antigravity.failoverQueue = ['a-nodata'];
+  const checkOnlyHtml = html(checkOnlySt);
+  assert.match(checkOnlyHtml, /Waiting on queued backup quota to verify - refresh limits to confirm headroom before Autopilot cuts\./);
+
+  const transientUnkHeroSt = state('antigravity', [agyActive], 'a-act', 'saved');
+  transientUnkHeroSt.antigravity.liveMetrics = { plan: 'UNKNOWN', gemini: '80%', claudeGpt: '80%', argon: '--', updatedAt: now };
+  const transientUnkHeroHtml = html(transientUnkHeroSt);
+  assert.match(transientUnkHeroHtml, /<span class="plan-badge ">PRO<\/span>/, 'transient UNKNOWN liveMetrics must preserve saved PRO Hero badge');
+
+  // 5. Paranoid Audit UI & CSS catches:
+  //    5a) Queued unknown-quota card button renders "#2 · Check" (matching Rail CHECK & Hover #2 check)
+  assert.match(cardSlice(waitingHtml, 'a-nodata'), /btn-relay is-queued is-paused[^>]*>#2 · Check</);
+  //    5b) Empty 0-profile signed-out Cockpit hides Refresh All (keeping clean + Add Account footer)
+  const emptySt = state('antigravity', [], null, 'none');
+  const emptyHtml = html(emptySt);
+  assert.doesNotMatch(emptyHtml, /data-action="REFRESH_ALL"/, '0-profile signed-out Cockpit must hide Refresh All');
+  assert.match(emptyHtml, /data-action="ADD_ACCOUNT"/, '0-profile signed-out Cockpit must keep + Add Account CTA');
+  //    5c) Unsaved Codex API Key Hero renders OpenAI API Key title without duplicating masked key
+  const apiKeySt = state('codex', [], null, 'unsaved');
+  apiKeySt.codex.liveSession = { email: 'sk-proj...9999', accountId: 'apikey:999', authMode: 'apikey', planTier: 'API_KEY', hasOAuthCreds: true, tokenExpiryDate: null, isExpired: false };
+  const apiKeyHtml = html(apiKeySt);
+  assert.match(apiKeyHtml, /<span class="hero-name">OpenAI API Key<\/span>/);
+  //    5d) HC disabled relay opacity reset & light-theme amber rules exist
+  assert.match(css, /body\.vscode-high-contrast \.btn-relay\.is-disabled[\s\S]*?opacity:\s*1/);
+  assert.match(css, /body\.vscode-light \.btn-relay\.is-partial/);
 });
